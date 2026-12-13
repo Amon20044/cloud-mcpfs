@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createInterface } from "node:readline";
 import { McpfsClient } from "@mcpfs/sdk";
+import { createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
 
 function usage(): void {
-  console.log(`Cloud MCPFS CLI — Linux VFS over Cloudflare R2 + Durable Objects
+  console.log(`Cloud MCPFS CLI — Self-Hosted Linux VFS & AI Agent Drive (SQLite + R2/S3)
 
-Env:
-  MCPFS_URL       Worker URL (default: http://127.0.0.1:8787)
+Self-Hosted Server Modes (zero hosted backend required; reads .env / R2_* / S3_*):
+  stdio                         Run MCP JSON-RPC 2.0 server over stdin/stdout (Claude, Cursor, T3)
+  serve [--port 8787]           Run self-hosted Streamable HTTP /mcp server locally or in Docker
+
+Remote/HTTP Client Env:
+  MCPFS_URL       Self-hosted server URL (default: http://127.0.0.1:8787)
   MCPFS_WORKSPACE Workspace name (default: default)
   MCPFS_BRANCH    Branch name (default: main)
   MCPFS_API_KEY   Optional Bearer token
@@ -38,6 +45,76 @@ async function main(): Promise<void> {
   const cmd = args[0];
   if (!cmd || cmd === "-h" || cmd === "--help") {
     usage();
+    return;
+  }
+
+  if (cmd === "stdio") {
+    loadDotEnv(".env");
+    loadDotEnv(".env.local");
+    const drive = createSelfHostedMcpfs();
+    const actor = { agent: process.env.MCPFS_AGENT ?? "mcp-stdio", scopes: ["read", "write", "admin"] as ("read" | "write" | "admin")[] };
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const req = JSON.parse(trimmed);
+        const res = await drive.handleMcp(req, actor);
+        // JSON-RPC notifications (no id) do not emit a response
+        if (req.id !== undefined && req.id !== null) {
+          process.stdout.write(`${JSON.stringify(res)}\n`);
+        }
+      } catch (err) {
+        process.stdout.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: err instanceof Error ? err.message : "Parse error" } })}\n`,
+        );
+      }
+    }
+    drive.close();
+    return;
+  }
+
+  if (cmd === "serve") {
+    loadDotEnv(".env");
+    loadDotEnv(".env.local");
+    const portIdx = args.indexOf("--port");
+    const port = portIdx > 0 && args[portIdx + 1] ? Number(args[portIdx + 1]) : Number(process.env.MCPFS_PORT ?? 8787);
+    const host = process.env.MCPFS_HOST ?? "127.0.0.1";
+    const apiKey = process.env.MCPFS_API_KEY;
+    const drive = createSelfHostedMcpfs();
+
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", `http://${host}:${port}`);
+      if (url.pathname === "/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, mode: "self-hosted", blobBackend: drive.blobBackend, sqlitePath: drive.sqlitePath }));
+        return;
+      }
+      if (apiKey && req.headers.authorization !== `Bearer ${apiKey}`) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+      if (url.pathname === "/mcp" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        const agent = String(req.headers["x-mcpfs-agent"] ?? "mcp-http");
+        const actor = { agent, scopes: ["read", "write", "admin"] as ("read" | "write" | "admin")[] };
+        const out = Array.isArray(body)
+          ? await Promise.all(body.map((r) => drive.handleMcp(r, actor)))
+          : await drive.handleMcp(body, actor);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(out));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found. Use GET /health or POST /mcp" }));
+    });
+
+    server.listen(port, host, () => {
+      console.error(`Cloud-MCPFS self-hosted MCP server listening on http://${host}:${port}/mcp (blobs: ${drive.blobBackend}, sqlite: ${drive.sqlitePath})`);
+    });
     return;
   }
 

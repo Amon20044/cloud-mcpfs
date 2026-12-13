@@ -1,72 +1,67 @@
-# Installing Cloud-MCPFS (`cloud-mcpfs`) for AI Clients
+# Installing Cloud-MCPFS (`cloud-mcpfs`) — Self-Hosted Setup
 
-This guide lets an AI coding assistant or user deploy and connect Cloud-MCPFS via Streamable HTTP MCP (`2025-03-26`), Node/TypeScript SDK, or Linux FUSE3.
+Cloud-MCPFS is a **100% self-hosted** open-source library and MCP server. Bring your own R2 / S3 bucket (or local disk) and SQLite — no hosted third-party server or Cloudflare Worker is required.
 
-## Option 1: Connect an MCP Client to a Running Cloud-MCPFS Endpoint
+## Option 1: Self-Hosted Local MCP (`stdio`) — Recommended for Claude Desktop, Cursor, T3 Code
 
-Add the following entry to your MCP client config (Claude Desktop, Claude Code, Cursor, T3 Code, Windsurf, or OpenAI Agents SDK):
+```bash
+git clone https://github.com/Amon20044/cloud-mcpfs.git
+cd cloud-mcpfs
+cp .env.example .env
+pnpm install && pnpm build
+```
+
+Add to your MCP client configuration:
 
 ```json
 {
   "mcpServers": {
     "cloud-mcpfs": {
-      "type": "streamable-http",
-      "url": "https://<your-worker>.workers.dev/mcp?workspace=default",
-      "headers": {
-        "Authorization": "Bearer <YOUR_MCPFS_API_KEY>",
-        "x-mcpfs-agent": "assistant"
+      "command": "node",
+      "args": ["/absolute/path/to/cloud-mcpfs/packages/cli/dist/index.js", "stdio"],
+      "env": {
+        "MCPFS_WORKSPACE": "default",
+        "MCPFS_SQLITE_PATH": "./.mcpfs/workspace.db",
+        "R2_S3_ENDPOINT": "https://<account-id>.r2.cloudflarestorage.com",
+        "R2_BUCKET": "my-agent-drive",
+        "R2_ACCESS_KEY_ID": "<your-r2-or-s3-key>",
+        "R2_SECRET_ACCESS_KEY": "<your-r2-or-s3-secret>"
       }
     }
   }
 }
 ```
 
-Verify connectivity:
-```bash
-curl -s https://<your-worker>.workers.dev/health
-```
+*(Omit the `R2_*` env vars to store CAS chunks locally on disk at `./.mcpfs/blobs`.)*
 
-## Option 2: Self-Host on Cloudflare Workers + R2 + Optional D1
-
-```bash
-git clone https://github.com/Amon20044/cloud-mcpfs.git
-cd cloud-mcpfs
-pnpm install
-pnpm build
-pnpm check
-
-# Create R2 bucket (required)
-npx wrangler r2 bucket create mcpfs
-
-# Optional: Create D1 database for L2 global FTS5 BM25 search
-npx wrangler d1 create mcpfs-index
-npx wrangler d1 execute mcpfs-index --remote --file packages/worker/migrations/0001_mcpfs_d1_index.sql
-
-# Deploy Worker + SQLite Durable Object
-pnpm --filter @mcpfs/worker deploy
-
-# Set bearer API key secret
-npx wrangler secret put MCPFS_API_KEY --config packages/worker/wrangler.jsonc
-```
-
-## Option 3: Embed Directly in TypeScript / Any Agent Framework
+## Option 2: Plug Directly Into Your Node / TypeScript Agent as a Library
 
 ```ts
-import { McpfsClient, toOpenAITools, toAnthropicTools, toVercelAITools, toLangChainTools } from "@mcpfs/sdk";
+import { createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
 
-const client = new McpfsClient({
-  baseUrl: process.env.MCPFS_URL!,
-  workspace: "agent-drive",
-  apiKey: process.env.MCPFS_API_KEY,
-});
+loadDotEnv(".env");
+const drive = createSelfHostedMcpfs();
 
-// Pick your framework (single 56-tool canonical registry):
-const openai = toOpenAITools(client);
-const claude = toAnthropicTools(client);
-const vercel = toVercelAITools(client);
-const langchain = toLangChainTools(client);
+const openai = drive.openAI();
+const claude = drive.anthropic();
+const vercel = drive.vercelAI();
+const langchain = drive.langChain();
 ```
+
+## Option 3: Self-Hosted Streamable HTTP Server (`mcpfs serve`)
+
+Run locally, in Docker, or on any VPS:
+
+```bash
+node packages/cli/dist/index.js serve --port 8787
+```
+
+Then connect any Streamable HTTP MCP client to `http://127.0.0.1:8787/mcp`.
+
+## Option 4 (Optional): Deploy on Your Own Cloudflare Account
+
+If you prefer edge SQLite Durable Objects + D1 + R2 on your own Cloudflare account, see `packages/worker/wrangler.jsonc` and deploy with `pnpm --filter @mcpfs/worker deploy`.
 
 ## Agent Skill
 
-Load `skills/cloud-mcpfs/SKILL.md` into your agent to teach surgical line/patch editing, budgeted 4-layer search, optimistic concurrency (`expectedVersion` + `idempotencyKey`), reversible `fs_trash`, and 4-tier `AgentMemory` hygiene.
+Load `skills/cloud-mcpfs/SKILL.md` into your agent to teach surgical line/patch editing, budgeted 4-layer search, optimistic concurrency (`expectedVersion` + `idempotencyKey`), reversible `fs_trash`, and 4-tier `AgentMemory`.

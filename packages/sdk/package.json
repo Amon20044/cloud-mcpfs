@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/self-hosted.d.ts",
+      "import": "./dist/self-hosted.js"
     }
   },
   "scripts": {

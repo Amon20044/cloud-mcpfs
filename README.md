@@ -107,47 +107,78 @@ All numbers below are real measured runs (zero synthetic estimates). See full me
 
 ---
 
-## Quickstart
+## Quickstart (100% Self-Hosted, Bring Your Own R2 / S3 / SQLite)
+
+Cloud-MCPFS is a **self-hosted library and MCP server** you plug directly into your own app, agent runtime, Docker container, or Cloudflare account. There is no hosted third-party server or vendor lock-in.
 
 ```bash
+git clone https://github.com/Amon20044/cloud-mcpfs.git
+cd cloud-mcpfs
+cp .env.example .env   # add your own R2 / S3 credentials (or leave blank for local disk CAS)
 pnpm install
 pnpm build
-pnpm check          # Typecheck + 8 test files (24 Vitest suites)
-pnpm bench:local    # Run local kernel benchmarks
+pnpm check             # Typecheck + 9 test files (25 Vitest suites)
 ```
 
-### Deploy Your Own Cloudflare Edge Instance
+### 1. Plug Directly Into Any Node / TypeScript Agent (Zero Server Needed)
+
+Uses built-in Node SQLite + SQLite FTS5 BM25 + your own R2 / S3 bucket (or local disk CAS if R2 env vars are unset):
+
+```ts
+import { createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
+
+loadDotEnv(".env");
+const drive = createSelfHostedMcpfs(); // auto-connects to your R2/S3 + local SQLite + FTS5
+
+// Single 56-tool canonical registry -> drop into any framework:
+const openai = drive.openAI({ branch: "main" });
+const claude = drive.anthropic({ categories: ["read", "write", "search", "memory"] });
+const vercel = drive.vercelAI({ readOnly: true });
+const langchain = drive.langChain();
+
+// Or call POSIX & CoW operations directly:
+await drive.vfs.fork("main", "agent-01");
+await drive.vfs.writeFile("/src/plan.md", "# Agent Drive\n", { branch: "agent-01", createParents: true });
+const hits = await drive.vfs.search("Agent Drive", { mode: "balanced" });
+```
+
+### 2. Plug Into Claude Desktop, Cursor, or T3 Code (`mcpfs stdio` or `mcpfs serve`)
+
+**Local MCP `stdio` (zero hosted server, reads `.env` for BYO R2 / S3):**
+```json
+{
+  "mcpServers": {
+    "cloud-mcpfs": {
+      "command": "node",
+      "args": ["/path/to/cloud-mcpfs/packages/cli/dist/index.js", "stdio"],
+      "env": {
+        "MCPFS_SQLITE_PATH": "./.mcpfs/workspace.db",
+        "R2_S3_ENDPOINT": "https://<account-id>.r2.cloudflarestorage.com",
+        "R2_BUCKET": "my-agent-drive",
+        "R2_ACCESS_KEY_ID": "<your-key>",
+        "R2_SECRET_ACCESS_KEY": "<your-secret>"
+      }
+    }
+  }
+}
+```
+
+**Or run your own Streamable HTTP `/mcp` server in Docker / VPS / localhost:**
+```bash
+node packages/cli/dist/index.js serve --port 8787
+```
+
+### 3. Optional: Deploy on Your Own Cloudflare Account (`packages/worker`)
+
+If you want global edge execution with SQLite Durable Objects + D1 FTS5 + R2 on **your own** Cloudflare account, `packages/worker` is included as an optional deployment template:
 
 ```bash
-# 1. Create your R2 bucket (and optional D1 database for global FTS5 search)
 npx wrangler r2 bucket create mcpfs
 # Optional D1 FTS5:
 # npx wrangler d1 create mcpfs-index
 # npx wrangler d1 execute mcpfs-index --remote --file packages/worker/migrations/0001_mcpfs_d1_index.sql
-
-# 2. Deploy Worker + SQLite Durable Object
 pnpm --filter @mcpfs/worker deploy
-
-# 3. Set API key secret
 npx wrangler secret put MCPFS_API_KEY --config packages/worker/wrangler.jsonc
-```
-
-### Drop Into Any AI Agent Framework (3 Lines)
-
-```ts
-import { McpfsClient, toOpenAITools, toAnthropicTools, toVercelAITools, toLangChainTools } from "@mcpfs/sdk";
-
-const client = new McpfsClient({
-  baseUrl: process.env.MCPFS_URL!,
-  workspace: "agent-01",
-  apiKey: process.env.MCPFS_API_KEY,
-});
-
-// Single 56-tool canonical registry -> zero framework lock-in:
-const openai = toOpenAITools(client, { branch: "main" });
-const claude = toAnthropicTools(client, { categories: ["read", "write", "search", "memory"] });
-const vercel = toVercelAITools(client, { readOnly: true });
-const langchain = toLangChainTools(client);
 ```
 
 ---

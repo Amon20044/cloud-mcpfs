@@ -173,9 +173,12 @@ END;
 `;
 
 function buildFtsMatch(query: string): string | null {
-  const terms = extractSearchTerms(query)
-    .map((t) => t.replace(/[^a-z0-9_]/g, ""))
-    .filter((t) => t.length >= 2);
+  const raw = query
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .match(/[a-z0-9_]+/g) ?? [];
+  const terms = [...new Set(raw.filter((t) => t.length >= 2))].slice(0, 12);
   if (terms.length === 0) return null;
   return terms.map((t) => `${t}*`).join(" OR ");
 }
@@ -599,7 +602,11 @@ export async function executeLayeredSearch(
           let pos = lower.indexOf(t);
           let count = 0;
           while (pos >= 0 && count < 6) {
-            count++;
+            // For very short tokens (<=3 chars, e.g. "93"), avoid false hits inside larger words/timestamps
+            const prevCh = pos > 0 ? lower[pos - 1]! : " ";
+            const nextCh = pos + t.length < lower.length ? lower[pos + t.length]! : " ";
+            const isBoundary = t.length > 3 || (!/[a-z0-9]/i.test(prevCh) && !/[a-z0-9]/i.test(nextCh));
+            if (isBoundary) count++;
             pos = lower.indexOf(t, pos + t.length);
           }
           if (count > 0) score += 2.0 + Math.min(count, 5) * 0.6;
