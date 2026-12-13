@@ -808,6 +808,7 @@ export async function handleMcpRequest(
             capabilities: {
               tools: { listChanged: false },
               resources: { subscribe: false, listChanged: false },
+              prompts: { listChanged: false },
             },
           },
         };
@@ -816,12 +817,51 @@ export async function handleMcpRequest(
       case "ping":
         return { jsonrpc: "2.0", id, result: {} };
 
+      case "prompts/list":
+        return { jsonrpc: "2.0", id, result: { prompts: [] } };
+
       case "tools/list":
         return {
           jsonrpc: "2.0",
           id,
           result: {
-            tools: MCP_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+            tools: MCP_TOOLS.map(({ name, category, description, inputSchema }) => {
+              const readOnly =
+                category === "read" ||
+                category === "search" ||
+                name === "memory_recall" ||
+                name === "memory_list" ||
+                name === "fs_statfs" ||
+                name === "fs_audit" ||
+                name === "fs_diff";
+              const destructive =
+                name === "fs_rm" ||
+                name === "fs_restore" ||
+                name === "memory_rollback" ||
+                name === "fs_delete_lines";
+              const idempotent =
+                readOnly ||
+                name === "fs_write" ||
+                name === "fs_edit" ||
+                name === "fs_edit_lines" ||
+                name === "fs_apply_patch" ||
+                name === "fs_prepend" ||
+                name === "fs_move_lines" ||
+                name === "fs_chmod" ||
+                name === "fs_setfattr";
+              return {
+                name,
+                description,
+                inputSchema,
+                annotations: {
+                  title: name,
+                  readOnlyHint: readOnly,
+                  destructiveHint: destructive,
+                  idempotentHint: idempotent,
+                  openWorldHint: false,
+                },
+              };
+            }),
           },
         };
 

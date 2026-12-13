@@ -18,6 +18,9 @@ A persistent, Linux/POSIX-modeled cloud filesystem, resource-aware 4-layer searc
 
 > *The agent is permanent. Its workspace and memory are permanent. Its computer is temporary.*
 
+> **How does `cloud-mcpfs` relate to OpenAI's `mcpfs`?**
+> OpenAI's `mcpfs` maps existing MCP servers onto a read-only local Linux filesystem so bash agents can call MCP tools like shell scripts. **`cloud-mcpfs` goes the other direction**: it is the persistent, writable, versioned cloud Linux filesystem and AI Agent Drive itself (backed by SQLite Durable Objects, D1 FTS5, and FastCDC R2/S3), exposing full file CRUD, surgical edits, O(1) CoW branches, and 4-tier AgentMemory over MCP, REST, SDKs, and FUSE3 so any disposable serverless sandbox can selectively pull only the workspace files and folders it needs.
+
 ---
 
 ## Top-Level Architecture

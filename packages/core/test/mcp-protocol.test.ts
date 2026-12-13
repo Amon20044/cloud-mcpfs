@@ -16,7 +16,13 @@ describe("MCP JSON-RPC 2.0 Protocol & Per-Agent RBAC", () => {
     expect((init.result as { protocolVersion: string }).protocolVersion).toBe("2025-03-26");
 
     const tools = await handleMcpRequest(vfs, { jsonrpc: "2.0", id: 2, method: "tools/list" }, actor);
-    expect((tools.result as { tools: unknown[] }).tools.length).toBeGreaterThanOrEqual(20);
+    const toolList = (tools.result as { tools: { name: string; annotations?: { readOnlyHint: boolean } }[] }).tools;
+    expect(toolList.length).toBeGreaterThanOrEqual(50);
+    expect(toolList.find((t) => t.name === "fs_cat")?.annotations?.readOnlyHint).toBe(true);
+    expect(toolList.find((t) => t.name === "fs_write")?.annotations?.readOnlyHint).toBe(false);
+
+    const prompts = await handleMcpRequest(vfs, { jsonrpc: "2.0", id: 20, method: "prompts/list" }, actor);
+    expect((prompts.result as { prompts: unknown[] }).prompts).toEqual([]);
 
     const wr = await handleMcpRequest(
       vfs,
