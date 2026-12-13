@@ -1,0 +1,84 @@
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import { handleMcpRequest, LinuxVfsEngine, MemoryBlobStore, NodeSqliteAdapter } from "../src/index.ts";
+
+describe("MCP JSON-RPC 2.0 Protocol & Per-Agent RBAC", () => {
+  it("completes initialize, tools/list, tools/call, resources/list, resources/read, and audit log", async () => {
+    const db = new DatabaseSync(":memory:");
+    const vfs = new LinuxVfsEngine({
+      workspaceId: "mcp-ws",
+      sql: new NodeSqliteAdapter(db),
+      blobs: new MemoryBlobStore(),
+    });
+    const actor = { agent: "coder-agent", scopes: ["read", "write"] as ("read" | "write")[] };
+
+    const init = await handleMcpRequest(vfs, { jsonrpc: "2.0", id: 1, method: "initialize" }, actor);
+    expect((init.result as { protocolVersion: string }).protocolVersion).toBe("2025-03-26");
+
+    const tools = await handleMcpRequest(vfs, { jsonrpc: "2.0", id: 2, method: "tools/list" }, actor);
+    expect((tools.result as { tools: unknown[] }).tools.length).toBeGreaterThanOrEqual(20);
+
+    const wr = await handleMcpRequest(
+      vfs,
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "fs_write", arguments: { path: "/notes/plan.md", content: "# MCPFS Plan\nWorks!" } },
+      },
+      actor,
+    );
+    expect(wr.error).toBeUndefined();
+
+    const rd = await handleMcpRequest(
+      vfs,
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "fs_read", arguments: { path: "/notes/plan.md" } },
+      },
+      actor,
+    );
+    expect((rd.result as { content: { text: string }[] }).content[0]!.text).toContain("MCPFS Plan");
+
+    const resList = await handleMcpRequest(vfs, { jsonrpc: "2.0", id: 5, method: "resources/list" }, actor);
+    expect((resList.result as { resources: { uri: string }[] }).resources[0]!.uri).toBe("mcpfs://mcp-ws/main/notes/plan.md");
+
+    const resRead = await handleMcpRequest(
+      vfs,
+      { jsonrpc: "2.0", id: 6, method: "resources/read", params: { uri: "mcpfs://mcp-ws/main/notes/plan.md" } },
+      actor,
+    );
+    expect((resRead.result as { contents: { text: string }[] }).contents[0]!.text).toContain("Works!");
+
+    // Enforce RBAC: read-only agent cannot write; prefix-jailed agent cannot escape
+    const reader = { agent: "readonly-bot", scopes: ["read"] as ("read")[] };
+    const denied = await handleMcpRequest(
+      vfs,
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "fs_write", arguments: { path: "/notes/plan.md", content: "hack" } },
+      },
+      reader,
+    );
+    expect(denied.error?.message).toContain("EACCES");
+
+    const jailed = { agent: "sandboxed-bot", scopes: ["read", "write"] as ("read" | "write")[], allowedPrefixes: ["/sandbox"] };
+    const jailErr = await handleMcpRequest(
+      vfs,
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "fs_read", arguments: { path: "/notes/plan.md" } },
+      },
+      jailed,
+    );
+    expect(jailErr.error?.message).toContain("EACCES");
+
+    expect(vfs.auditLog({ agent: "coder-agent" }).length).toBeGreaterThan(0);
+  });
+});

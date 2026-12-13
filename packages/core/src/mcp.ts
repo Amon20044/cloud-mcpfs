@@ -1,0 +1,916 @@
+import { AgentMemory, type MemoryTier } from "./memory.ts";
+import { PosixError, type ActorContext } from "./posix.ts";
+import type { LinuxVfsEngine } from "./vfs.ts";
+
+/**
+ * Spec-compliant Streamable HTTP MCP Server (JSON-RPC 2.0, protocol 2025-03-26).
+ * Single source of truth for all 36 Linux POSIX, line-editing, parallel search,
+ * Git-style branching/snapshot, and Agent Long-Term Memory tools.
+ */
+
+export interface JsonRpcRequest {
+  jsonrpc: "2.0";
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+export interface McpToolDef {
+  name: string;
+  category: "read" | "write" | "search" | "branch" | "memory" | "admin";
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export const MCP_TOOLS: McpToolDef[] = [
+  // ---------- Read & Inspection ----------
+  {
+    name: "fs_cat",
+    category: "read",
+    description: "Read a file's text or an exact 1-indexed line range [startLine..endLine] with optional line numbers (Linux cat/nl/sed).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute POSIX file path" },
+        startLine: { type: "number", description: "1-indexed start line (default: 1)" },
+        endLine: { type: "number", description: "1-indexed inclusive end line" },
+        numberLines: { type: "boolean", description: "Prefix each line with its line number" },
+        branch: { type: "string" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_read",
+    category: "read",
+    description: "Read UTF-8 file text or byte range [offset, offset+length) via POSIX pread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        offset: { type: "number" },
+        length: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_head",
+    category: "read",
+    description: "Read the first N lines of a file (Linux head -n).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        lines: { type: "number", description: "Number of lines (default: 20)" },
+        numberLines: { type: "boolean" },
+        branch: { type: "string" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_tail",
+    category: "read",
+    description: "Read the last N lines of a file (Linux tail -n).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        lines: { type: "number", description: "Number of lines (default: 20)" },
+        numberLines: { type: "boolean" },
+        branch: { type: "string" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_wc",
+    category: "read",
+    description: "Count lines, words, bytes, and characters in a file (Linux wc).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_batch_read",
+    category: "read",
+    description: "Read multiple files in parallel with bounded concurrency.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: { type: "array", items: { type: "string" } },
+        branch: { type: "string" },
+      },
+      required: ["paths"],
+    },
+  },
+  {
+    name: "fs_stat",
+    category: "read",
+    description: "Return POSIX inode metadata (ino, mode, size, nlink, version, contentHash, storage tier).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        followSymlinks: { type: "boolean" },
+        branch: { type: "string" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_ls",
+    category: "read",
+    description: "List directory entries with POSIX mode strings, sizes, and inode numbers (Linux ls).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, branch: { type: "string" } },
+    },
+  },
+  {
+    name: "fs_tree",
+    category: "read",
+    description: "Render an ASCII directory tree (Linux tree).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, maxDepth: { type: "number" }, branch: { type: "string" } },
+    },
+  },
+  {
+    name: "fs_du",
+    category: "read",
+    description: "Summarize byte and file usage per subdirectory (Linux du).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, maxDepth: { type: "number" }, branch: { type: "string" } },
+    },
+  },
+  {
+    name: "fs_diff_files",
+    category: "read",
+    description: "Compute a unified line-by-line diff between two files (or the same file across two branches).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pathA: { type: "string" },
+        pathB: { type: "string" },
+        branchA: { type: "string" },
+        branchB: { type: "string" },
+      },
+      required: ["pathA", "pathB"],
+    },
+  },
+
+  // ---------- Write & Surgical Line Editing ----------
+  {
+    name: "fs_write",
+    category: "write",
+    description: "Write UTF-8 text to a file (inline SQLite <=16KiB, FastCDC R2 CAS >16KiB) with optional optimistic version check.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        content: { type: "string" },
+        createParents: { type: "boolean" },
+        expectedVersion: { type: "number" },
+        mode: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["path", "content"],
+    },
+  },
+  {
+    name: "fs_batch_write",
+    category: "write",
+    description: "Write multiple files in parallel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        files: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { path: { type: "string" }, content: { type: "string" }, mode: { type: "number" } },
+            required: ["path", "content"],
+          },
+        },
+        branch: { type: "string" },
+      },
+      required: ["files"],
+    },
+  },
+  {
+    name: "fs_touch",
+    category: "write",
+    description: "Create an empty file if missing, or update timestamps on an existing file (Linux touch).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_append",
+    category: "write",
+    description: "Append UTF-8 text to a file (creating it if missing).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, content: { type: "string" }, branch: { type: "string" } },
+      required: ["path", "content"],
+    },
+  },
+  {
+    name: "fs_edit",
+    category: "write",
+    description: "Atomically replace target text inside a file with optimistic version verification.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        oldString: { type: "string" },
+        newString: { type: "string" },
+        replaceAll: { type: "boolean" },
+        branch: { type: "string" },
+      },
+      required: ["path", "oldString", "newString"],
+    },
+  },
+  {
+    name: "fs_edit_lines",
+    category: "write",
+    description: "Replace an exact 1-indexed line range [startLine..endLine] with new content atomically.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        startLine: { type: "number" },
+        endLine: { type: "number" },
+        replacement: { type: "string" },
+        expectedVersion: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["path", "startLine", "endLine", "replacement"],
+    },
+  },
+  {
+    name: "fs_insert_lines",
+    category: "write",
+    description: "Insert lines after a 1-indexed line number (use afterLine=0 to prepend at top).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        afterLine: { type: "number" },
+        content: { type: "string" },
+        branch: { type: "string" },
+      },
+      required: ["path", "afterLine", "content"],
+    },
+  },
+  {
+    name: "fs_delete_lines",
+    category: "write",
+    description: "Delete exact 1-indexed lines [startLine..endLine] from a file.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        startLine: { type: "number" },
+        endLine: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["path", "startLine", "endLine"],
+    },
+  },
+  {
+    name: "fs_copy_lines",
+    category: "write",
+    description: "Copy lines [startLine..endLine] from srcPath into dstPath (overwrite, append, or insert after a line; works across branches).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        srcPath: { type: "string" },
+        dstPath: { type: "string" },
+        startLine: { type: "number" },
+        endLine: { type: "number" },
+        insertMode: { type: "string", enum: ["overwrite", "append", "insert"] },
+        insertAfterLine: { type: "number" },
+        sourceBranch: { type: "string" },
+        targetBranch: { type: "string" },
+      },
+      required: ["srcPath", "dstPath", "startLine", "endLine"],
+    },
+  },
+  {
+    name: "fs_replace_in_files",
+    category: "write",
+    description: "Search-and-replace across multiple workspace files matching a glob, with optional dryRun preview.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: { type: "string" },
+        replacement: { type: "string" },
+        rootPath: { type: "string" },
+        glob: { type: "string" },
+        regex: { type: "boolean" },
+        ignoreCase: { type: "boolean" },
+        dryRun: { type: "boolean" },
+        branch: { type: "string" },
+      },
+      required: ["pattern", "replacement"],
+    },
+  },
+  {
+    name: "fs_mkdir",
+    category: "write",
+    description: "Create a directory (supports recursive mkdir -p).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, recursive: { type: "boolean" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_rm",
+    category: "write",
+    description: "Remove a file, symlink, or directory (supports recursive and force).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, recursive: { type: "boolean" }, force: { type: "boolean" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_mv",
+    category: "write",
+    description: "Atomically rename or move a file or directory.",
+    inputSchema: {
+      type: "object",
+      properties: { from: { type: "string" }, to: { type: "string" }, branch: { type: "string" } },
+      required: ["from", "to"],
+    },
+  },
+  {
+    name: "fs_cp",
+    category: "write",
+    description: "Instant O(1) Copy-on-Write file copy sharing immutable R2 CAS chunks.",
+    inputSchema: {
+      type: "object",
+      properties: { from: { type: "string" }, to: { type: "string" }, createParents: { type: "boolean" }, branch: { type: "string" } },
+      required: ["from", "to"],
+    },
+  },
+  {
+    name: "fs_ln",
+    category: "write",
+    description: "Create a POSIX symbolic link (default) or hardlink.",
+    inputSchema: {
+      type: "object",
+      properties: { target: { type: "string" }, path: { type: "string" }, symbolic: { type: "boolean" }, branch: { type: "string" } },
+      required: ["target", "path"],
+    },
+  },
+  {
+    name: "fs_chmod",
+    category: "write",
+    description: "Change POSIX permission bits on a file or directory.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, mode: { type: "number" }, branch: { type: "string" } },
+      required: ["path", "mode"],
+    },
+  },
+
+  // ---------- Layer-by-Layer Parallel Search & Occurrences ----------
+  {
+    name: "fs_search",
+    category: "search",
+    description: "4-layer parallel search (L0:cwd + L1:tree + L2:D1 FTS5 BM25 + L3:parallel R2 deep scan) ranked by proximity and relevance.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        cwd: { type: "string", description: "Current working directory for L0 proximity boost" },
+        glob: { type: "string" },
+        limit: { type: "number" },
+        deepScan: { type: "boolean" },
+        branch: { type: "string" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "fs_search_occurrences",
+    category: "search",
+    description: "Find every occurrence of a literal or regex pattern across a file or directory tree in parallel, with line/column numbers and surrounding context lines (grep -n -C).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: { type: "string" },
+        path: { type: "string", description: "Optional single file or directory path" },
+        glob: { type: "string" },
+        regex: { type: "boolean" },
+        ignoreCase: { type: "boolean" },
+        contextLines: { type: "number" },
+        maxMatches: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
+    name: "fs_grep",
+    category: "search",
+    description: "Search file contents by regex pattern (Linux grep).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: { type: "string" },
+        rootPath: { type: "string" },
+        glob: { type: "string" },
+        ignoreCase: { type: "boolean" },
+        maxMatches: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
+    name: "fs_find",
+    category: "search",
+    description: "Recursively find files, directories, or symlinks matching an optional glob pattern.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        rootPath: { type: "string" },
+        pattern: { type: "string" },
+        type: { type: "string", enum: ["file", "dir", "symlink"] },
+        maxDepth: { type: "number" },
+        branch: { type: "string" },
+      },
+    },
+  },
+
+  // ---------- Git-Like O(1) CoW Branching, Snapshots & Merge ----------
+  {
+    name: "fs_fork",
+    category: "branch",
+    description: "Create an instant O(1) Copy-on-Write branch fork for isolated parallel agent work.",
+    inputSchema: {
+      type: "object",
+      properties: { sourceBranch: { type: "string" }, newBranch: { type: "string" } },
+      required: ["newBranch"],
+    },
+  },
+  {
+    name: "fs_snapshot",
+    category: "branch",
+    description: "Create an instant O(1) immutable named snapshot of a branch.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string" }, branch: { type: "string" }, message: { type: "string" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "fs_restore",
+    category: "branch",
+    description: "Roll back a branch to a previously created named snapshot.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "fs_diff",
+    category: "branch",
+    description: "Diff file-level changes between two branches or snapshots.",
+    inputSchema: {
+      type: "object",
+      properties: { from: { type: "string" }, to: { type: "string" } },
+      required: ["from", "to"],
+    },
+  },
+  {
+    name: "fs_merge",
+    category: "branch",
+    description: "Three-way path-level merge with structured conflict reporting.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sourceBranch: { type: "string" },
+        targetBranch: { type: "string" },
+        strategy: { type: "string", enum: ["abort", "ours", "theirs"] },
+      },
+      required: ["sourceBranch", "targetBranch"],
+    },
+  },
+
+  // ---------- Agent Long-Term Memory (Linux FS Brain) ----------
+  {
+    name: "memory_remember",
+    category: "memory",
+    description: "Store a structured Markdown memory in episodic, semantic, procedural, or working tier.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tier: { type: "string", enum: ["episodic", "semantic", "procedural", "working"] },
+        key: { type: "string", description: "Short topic/event identifier" },
+        content: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        source: { type: "string" },
+        confidence: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["tier", "key", "content"],
+    },
+  },
+  {
+    name: "memory_recall",
+    category: "memory",
+    description: "Recall relevant memories using 4-layer parallel search across agent memory tiers.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        tier: { type: "string", enum: ["episodic", "semantic", "procedural", "working"] },
+        limit: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "memory_checkpoint",
+    category: "memory",
+    description: "Create an instant O(1) memory snapshot before risky agent reasoning or writes.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string" }, message: { type: "string" }, branch: { type: "string" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "memory_rollback",
+    category: "memory",
+    description: "Instantly roll back agent memory to a named checkpoint.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string" } },
+      required: ["name"],
+    },
+  },
+
+  // ---------- Telemetry & Audit ----------
+  {
+    name: "fs_statfs",
+    category: "admin",
+    description: "Return filesystem & CAS deduplication telemetry (branches, files, physical vs logical bytes, dedup %).",
+    inputSchema: {
+      type: "object",
+      properties: { branch: { type: "string" } },
+    },
+  },
+  {
+    name: "fs_audit",
+    category: "admin",
+    description: "Retrieve per-agent audit log events.",
+    inputSchema: {
+      type: "object",
+      properties: { limit: { type: "number" }, agent: { type: "string" }, branch: { type: "string" } },
+    },
+  },
+];
+
+export async function handleMcpRequest(
+  vfs: LinuxVfsEngine,
+  req: JsonRpcRequest,
+  actor?: ActorContext,
+): Promise<JsonRpcResponse> {
+  const id = req.id ?? null;
+
+  try {
+    switch (req.method) {
+      case "initialize":
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: "2025-03-26",
+            serverInfo: { name: "cloud-mcpfs", version: "1.0.0" },
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+            },
+          },
+        };
+
+      case "notifications/initialized":
+      case "ping":
+        return { jsonrpc: "2.0", id, result: {} };
+
+      case "tools/list":
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            tools: MCP_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+          },
+        };
+
+      case "resources/list": {
+        const files = vfs.find("/", { type: "file", actor });
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            resources: files.slice(0, 200).map((f) => ({
+              uri: `mcpfs://${vfs.workspaceId}/${vfs.config.defaultBranch}${f.path}`,
+              name: f.path,
+              mimeType: f.path.endsWith(".json") ? "application/json" : "text/plain",
+            })),
+          },
+        };
+      }
+
+      case "resources/read": {
+        const uri = String(req.params?.uri ?? "");
+        const m = uri.match(/^mcpfs:\/\/[^/]+\/([^/]+)(\/.*)$/);
+        if (!m) throw new PosixError("EINVAL", `invalid mcpfs resource URI '${uri}'`);
+        const [, branch, path] = m;
+        const text = await vfs.readText(path!, { branch: branch!, actor });
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: { contents: [{ uri, mimeType: "text/plain", text }] },
+        };
+      }
+
+      case "tools/call": {
+        const name = String(req.params?.name ?? "");
+        const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
+        const data = await dispatchMcpTool(vfs, name, args, actor);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
+            structuredContent: typeof data === "object" && data !== null ? data : { value: data },
+          },
+        };
+      }
+
+      default:
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Method not found: ${req.method}` },
+        };
+    }
+  } catch (err) {
+    if (err instanceof PosixError) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000 - err.errno, message: err.message, data: err.toJSON() },
+      };
+    }
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32603, message: err instanceof Error ? err.message : "Internal MCPFS error" },
+    };
+  }
+}
+
+export async function dispatchMcpTool(
+  vfs: LinuxVfsEngine,
+  name: string,
+  a: Record<string, unknown>,
+  actor?: ActorContext,
+): Promise<unknown> {
+  const branch = typeof a.branch === "string" ? a.branch : vfs.config.defaultBranch;
+  const mem = new AgentMemory(vfs);
+
+  switch (name) {
+    case "fs_cat":
+      return vfs.cat(String(a.path), {
+        branch,
+        startLine: typeof a.startLine === "number" ? a.startLine : undefined,
+        endLine: typeof a.endLine === "number" ? a.endLine : undefined,
+        numberLines: Boolean(a.numberLines),
+        actor,
+      });
+    case "fs_read": {
+      if (typeof a.offset === "number" || typeof a.length === "number") {
+        const bytes = await vfs.pread(String(a.path), Number(a.offset ?? 0), typeof a.length === "number" ? a.length : undefined, { branch, actor });
+        return new TextDecoder().decode(bytes);
+      }
+      return vfs.readText(String(a.path), { branch, actor });
+    }
+    case "fs_head":
+      return vfs.head(String(a.path), typeof a.lines === "number" ? a.lines : 20, { branch, numberLines: Boolean(a.numberLines), actor });
+    case "fs_tail":
+      return vfs.tail(String(a.path), typeof a.lines === "number" ? a.lines : 20, { branch, numberLines: Boolean(a.numberLines), actor });
+    case "fs_wc":
+      return vfs.wc(String(a.path), { branch, actor });
+    case "fs_batch_read":
+      return vfs.batchRead((a.paths as string[]) ?? [], { branch, actor });
+    case "fs_batch_write":
+      return vfs.batchWrite((a.files as { path: string; content: string; mode?: number }[]) ?? [], { branch, actor });
+    case "fs_touch":
+      return vfs.touch(String(a.path), { branch, actor });
+    case "fs_write":
+      return vfs.writeFile(String(a.path), String(a.content ?? ""), {
+        branch,
+        createParents: Boolean(a.createParents ?? true),
+        expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
+        mode: typeof a.mode === "number" ? a.mode : undefined,
+        actor,
+      });
+    case "fs_edit":
+      return vfs.editFile(String(a.path), String(a.oldString), String(a.newString), { branch, replaceAll: Boolean(a.replaceAll), actor });
+    case "fs_edit_lines":
+      return vfs.editLines(String(a.path), {
+        branch,
+        startLine: Number(a.startLine),
+        endLine: Number(a.endLine),
+        replacement: String(a.replacement ?? ""),
+        expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
+        actor,
+      });
+    case "fs_insert_lines":
+      return vfs.insertLines(String(a.path), {
+        branch,
+        afterLine: Number(a.afterLine ?? 0),
+        content: String(a.content ?? ""),
+        actor,
+      });
+    case "fs_delete_lines":
+      return vfs.deleteLines(String(a.path), {
+        branch,
+        startLine: Number(a.startLine),
+        endLine: Number(a.endLine),
+        actor,
+      });
+    case "fs_copy_lines":
+      return vfs.copyLines(String(a.srcPath), String(a.dstPath), {
+        branch,
+        startLine: Number(a.startLine),
+        endLine: Number(a.endLine),
+        insertMode: (a.insertMode as "overwrite" | "append" | "insert" | undefined) ?? "overwrite",
+        insertAfterLine: typeof a.insertAfterLine === "number" ? a.insertAfterLine : undefined,
+        sourceBranch: typeof a.sourceBranch === "string" ? a.sourceBranch : branch,
+        targetBranch: typeof a.targetBranch === "string" ? a.targetBranch : branch,
+        actor,
+      });
+    case "fs_replace_in_files":
+      return vfs.replaceInFiles(String(a.pattern), String(a.replacement ?? ""), {
+        branch,
+        rootPath: typeof a.rootPath === "string" ? a.rootPath : "/",
+        glob: typeof a.glob === "string" ? a.glob : undefined,
+        regex: Boolean(a.regex),
+        ignoreCase: Boolean(a.ignoreCase),
+        dryRun: Boolean(a.dryRun),
+        actor,
+      });
+    case "fs_append":
+      return vfs.appendFile(String(a.path), String(a.content ?? ""), { branch, createParents: true, actor });
+    case "fs_stat":
+      return a.followSymlinks === false ? vfs.lstat(String(a.path), { branch, actor }) : vfs.stat(String(a.path), { branch, actor });
+    case "fs_ls":
+      return vfs.readdir(typeof a.path === "string" ? a.path : "/", { branch, actor });
+    case "fs_mkdir":
+      return vfs.mkdir(String(a.path), { branch, recursive: Boolean(a.recursive ?? true), actor });
+    case "fs_rm":
+      vfs.rm(String(a.path), { branch, recursive: Boolean(a.recursive), force: Boolean(a.force), actor });
+      return { ok: true, removed: String(a.path) };
+    case "fs_mv":
+      vfs.rename(String(a.from), String(a.to), { branch, actor });
+      return { ok: true, from: String(a.from), to: String(a.to) };
+    case "fs_cp":
+      return vfs.copyFile(String(a.from), String(a.to), { branch, createParents: Boolean(a.createParents ?? true), actor });
+    case "fs_ln":
+      return a.symbolic === false
+        ? vfs.link(String(a.target), String(a.path), { branch, actor })
+        : vfs.symlink(String(a.target), String(a.path), { branch, actor });
+    case "fs_chmod":
+      return vfs.chmod(String(a.path), Number(a.mode), { branch, actor });
+    case "fs_search":
+      return vfs.search(String(a.query), {
+        branch,
+        cwd: typeof a.cwd === "string" ? a.cwd : "/",
+        glob: typeof a.glob === "string" ? a.glob : undefined,
+        limit: typeof a.limit === "number" ? a.limit : undefined,
+        deepScan: Boolean(a.deepScan),
+        actor,
+      });
+    case "fs_search_occurrences":
+      return vfs.searchOccurrences(String(a.pattern), {
+        branch,
+        path: typeof a.path === "string" ? a.path : undefined,
+        glob: typeof a.glob === "string" ? a.glob : undefined,
+        regex: a.regex !== false,
+        ignoreCase: Boolean(a.ignoreCase),
+        contextLines: typeof a.contextLines === "number" ? a.contextLines : 2,
+        maxMatches: typeof a.maxMatches === "number" ? a.maxMatches : undefined,
+        actor,
+      });
+    case "fs_grep":
+      return vfs.grep(String(a.pattern), {
+        branch,
+        rootPath: typeof a.rootPath === "string" ? a.rootPath : "/",
+        glob: typeof a.glob === "string" ? a.glob : undefined,
+        ignoreCase: Boolean(a.ignoreCase),
+        maxMatches: typeof a.maxMatches === "number" ? a.maxMatches : undefined,
+        actor,
+      });
+    case "fs_find":
+      return vfs.find(typeof a.rootPath === "string" ? a.rootPath : "/", {
+        branch,
+        pattern: typeof a.pattern === "string" ? a.pattern : undefined,
+        type: a.type as "file" | "dir" | "symlink" | undefined,
+        maxDepth: typeof a.maxDepth === "number" ? a.maxDepth : undefined,
+        actor,
+      });
+    case "fs_tree":
+      return vfs.tree(typeof a.path === "string" ? a.path : "/", {
+        branch,
+        maxDepth: typeof a.maxDepth === "number" ? a.maxDepth : undefined,
+        actor,
+      });
+    case "fs_du":
+      return vfs.du(typeof a.path === "string" ? a.path : "/", {
+        branch,
+        maxDepth: typeof a.maxDepth === "number" ? a.maxDepth : 2,
+        actor,
+      });
+    case "fs_diff_files":
+      return vfs.diffFiles(String(a.pathA), String(a.pathB), {
+        branchA: typeof a.branchA === "string" ? a.branchA : branch,
+        branchB: typeof a.branchB === "string" ? a.branchB : branch,
+        actor,
+      });
+    case "fs_fork":
+      return vfs.fork(typeof a.sourceBranch === "string" ? a.sourceBranch : vfs.config.defaultBranch, String(a.newBranch), { actor });
+    case "fs_snapshot":
+      return vfs.snapshot(String(a.name), { branch, message: typeof a.message === "string" ? a.message : "", actor });
+    case "fs_restore":
+      return vfs.restore(String(a.name), { actor });
+    case "fs_diff":
+      return vfs.diff(String(a.from), String(a.to));
+    case "fs_merge":
+      return vfs.merge(String(a.sourceBranch), String(a.targetBranch), {
+        strategy: (a.strategy as "abort" | "ours" | "theirs" | undefined) ?? "abort",
+        actor,
+      });
+    case "memory_remember":
+      return mem.remember({
+        tier: (a.tier as MemoryTier) ?? "semantic",
+        key: String(a.key),
+        content: String(a.content),
+        tags: Array.isArray(a.tags) ? (a.tags as string[]) : undefined,
+        source: typeof a.source === "string" ? a.source : undefined,
+        confidence: typeof a.confidence === "number" ? a.confidence : undefined,
+        branch,
+        actor,
+      });
+    case "memory_recall":
+      return mem.recall(String(a.query), {
+        tier: a.tier as MemoryTier | undefined,
+        limit: typeof a.limit === "number" ? a.limit : 8,
+        branch,
+        actor,
+      });
+    case "memory_checkpoint":
+      return mem.checkpoint(String(a.name), {
+        branch,
+        message: typeof a.message === "string" ? a.message : undefined,
+        actor,
+      });
+    case "memory_rollback":
+      return mem.rollback(String(a.name), { actor });
+    case "fs_statfs":
+      return vfs.statfs(branch);
+    case "fs_audit":
+      return vfs.auditLog({
+        limit: typeof a.limit === "number" ? a.limit : 50,
+        agent: typeof a.agent === "string" ? a.agent : undefined,
+        branch: typeof a.branch === "string" ? a.branch : undefined,
+      });
+    default:
+      throw new PosixError("EINVAL", `unknown MCP tool '${name}'`);
+  }
+}

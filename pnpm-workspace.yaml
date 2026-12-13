@@ -1,0 +1,7 @@
+packages:
+  - "packages/*"
+  - "benchmarks"
+
+allowBuilds:
+  esbuild: true
+  workerd: true

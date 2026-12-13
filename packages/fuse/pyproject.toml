@@ -1,0 +1,9 @@
+[project]
+name = "mcpfs-fuse"
+version = "1.0.0"
+description = "Linux FUSE3 mount bridge for Cloud MCPFS workspaces"
+requires-python = ">=3.10"
+dependencies = ["fusepy>=3.0.1"]
+
+[project.scripts]
+mcpfs-mount = "mcpfs_fuse:main"

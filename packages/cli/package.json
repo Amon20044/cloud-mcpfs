@@ -1,0 +1,16 @@
+{
+  "name": "@mcpfs/cli",
+  "version": "1.0.0",
+  "description": "Linux-style CLI for Cloud MCPFS workspaces",
+  "type": "module",
+  "bin": {
+    "mcpfs": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@mcpfs/sdk": "workspace:*"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "@mcpfs/benchmarks",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@mcpfs/core": "workspace:*",
+    "@mcpfs/sdk": "workspace:*"
+  }
+}

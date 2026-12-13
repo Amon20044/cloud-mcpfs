@@ -1,0 +1,2772 @@
+import { assertAccess, DEFAULT_ACTOR } from "./auth.ts";
+import { chunkAndHash, sha256Hex } from "./cdc.ts";
+import { resolveMcpfsConfig, type McpfsConfig, type PartialMcpfsConfig } from "./config.ts";
+import { basename, dirname, globToRegExp, joinPath, normalizePath, resolveSymlinkTarget, splitPath } from "./path.ts";
+import {
+  DEFAULT_DIR_MODE,
+  DEFAULT_FILE_MODE,
+  DEFAULT_LINK_MODE,
+  formatMode,
+  isDir,
+  isFile,
+  isSymlink,
+  PosixError,
+  S_IFMT,
+  fileTypeOf,
+  type ActorContext,
+  type AuditEvent,
+  type BranchInfo,
+  type DiffEntry,
+  type Dirent,
+  type GcReport,
+  type GrepMatch,
+  type LockInfo,
+  type MergeConflict,
+  type MergeResult,
+  type SnapshotInfo,
+  type Stat,
+  type StatFs,
+  type WatchEvent,
+} from "./posix.ts";
+import { MCPFS_SCHEMA_SQL } from "./schema.ts";
+import {
+  executeLayeredSearch,
+  parallelMap,
+  type LayeredSearchOptions,
+  type LayeredSearchResult,
+  type SearchIndexAdapter,
+} from "./search.ts";
+import type { BlobStore, SqlAdapter } from "./storage.ts";
+
+/* ---------- Internal row shapes ---------- */
+
+interface BranchRow {
+  id: number;
+  name: string;
+  parent_id: number | null;
+  base_seq: number;
+  head_seq: number;
+  created_at: number;
+  created_by: string;
+}
+
+interface InodeRow {
+  branch_id: number;
+  ino: number;
+  seq: number;
+  deleted: number;
+  mode: number;
+  uid: number;
+  gid: number;
+  size: number;
+  nlink: number;
+  version: number;
+  content_hash: string | null;
+  storage: "none" | "inline" | "cas";
+  inline_data: Uint8Array | null;
+  symlink_tgt: string | null;
+  chunk_count: number;
+  atime_ms: number;
+  mtime_ms: number;
+  ctime_ms: number;
+}
+
+interface DentryRow {
+  branch_id: number;
+  parent_ino: number;
+  name: string;
+  seq: number;
+  child_ino: number | null;
+  deleted: number;
+}
+
+interface ManifestRow {
+  content_hash: string;
+  ord: number;
+  chunk_hash: string;
+  offset_bytes: number;
+  length_bytes: number;
+}
+
+interface BranchSlice {
+  branchId: number;
+  maxSeq: number;
+}
+
+export interface VfsOptions {
+  workspaceId: string;
+  tenantId?: string;
+  sql: SqlAdapter;
+  blobs: BlobStore;
+  /** Optional D1 FTS5 / SQLite FTS5 / custom search index for L2 parallel search. */
+  searchIndex?: SearchIndexAdapter | null;
+  /** Complete zero-hardcoding runtime configuration (every default is overridable). */
+  config?: PartialMcpfsConfig;
+  inlineThresholdBytes?: number;
+  hotCacheMaxBytes?: number;
+  onWatch?: (event: WatchEvent) => void;
+  now?: () => number;
+}
+
+export interface CatResult {
+  path: string;
+  branch: string;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  hasMore: boolean;
+  content: string;
+}
+
+export interface WcResult {
+  path: string;
+  lines: number;
+  words: number;
+  bytes: number;
+  chars: number;
+}
+
+export interface OccurrenceMatch {
+  path: string;
+  line: number;
+  column: number;
+  match: string;
+  text: string;
+  before: string[];
+  after: string[];
+}
+
+export interface OccurrenceSearchResult {
+  pattern: string;
+  totalMatches: number;
+  filesMatched: number;
+  truncated: boolean;
+  matches: OccurrenceMatch[];
+}
+
+export interface FileDiffLine {
+  type: "context" | "add" | "remove";
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+}
+
+export interface FileDiffResult {
+  pathA: string;
+  pathB: string;
+  added: number;
+  removed: number;
+  unified: string;
+  lines: FileDiffLine[];
+}
+
+export interface DuEntry {
+  path: string;
+  bytes: number;
+  files: number;
+}
+
+export interface WriteOptions {
+  branch?: string;
+  mode?: number;
+  createParents?: boolean;
+  expectedVersion?: number;
+  actor?: ActorContext;
+}
+
+export interface ReadOptions {
+  branch?: string;
+  actor?: ActorContext;
+}
+
+/**
+ * Simple bounded LRU cache for hot R2 CAS chunks (keeps hot reads inside the DO/process).
+ */
+class ChunkLru {
+  private readonly map = new Map<string, Uint8Array>();
+  private bytes = 0;
+  private readonly maxBytes: number;
+  hits = 0;
+  misses = 0;
+
+  constructor(maxBytes: number) {
+    this.maxBytes = maxBytes;
+  }
+
+  get(key: string): Uint8Array | undefined {
+    const val = this.map.get(key);
+    if (!val) {
+      this.misses++;
+      return undefined;
+    }
+    this.hits++;
+    this.map.delete(key);
+    this.map.set(key, val);
+    return val;
+  }
+
+  set(key: string, val: Uint8Array): void {
+    if (this.maxBytes <= 0 || val.byteLength > this.maxBytes) return;
+    const prev = this.map.get(key);
+    if (prev) {
+      this.bytes -= prev.byteLength;
+      this.map.delete(key);
+    }
+    while (this.bytes + val.byteLength > this.maxBytes && this.map.size > 0) {
+      const oldestKey = this.map.keys().next().value!;
+      const oldestVal = this.map.get(oldestKey)!;
+      this.map.delete(oldestKey);
+      this.bytes -= oldestVal.byteLength;
+    }
+    this.map.set(key, val);
+    this.bytes += val.byteLength;
+  }
+
+  delete(key: string): void {
+    const prev = this.map.get(key);
+    if (prev) {
+      this.bytes -= prev.byteLength;
+      this.map.delete(key);
+    }
+  }
+}
+
+const ROOT_INO = 1;
+const UTF8_ENC = new TextEncoder();
+const UTF8_DEC = new TextDecoder("utf-8", { fatal: false });
+
+/**
+ * LinuxVfsEngine — Production Linux/POSIX Virtual Filesystem over SQLite + Content-Addressable R2/S3.
+ */
+export class LinuxVfsEngine {
+  readonly workspaceId: string;
+  readonly tenantId: string;
+  readonly config: McpfsConfig;
+  private readonly sql: SqlAdapter;
+  private readonly blobs: BlobStore;
+  private readonly searchIndex: SearchIndexAdapter | null;
+  private readonly inlineThreshold: number;
+  private readonly cache: ChunkLru;
+  private readonly onWatch?: (event: WatchEvent) => void;
+  private readonly now: () => number;
+
+  constructor(opts: VfsOptions) {
+    this.workspaceId = opts.workspaceId;
+    this.config = resolveMcpfsConfig({
+      ...opts.config,
+      tenantId: opts.tenantId ?? opts.config?.tenantId,
+      inlineThresholdBytes: opts.inlineThresholdBytes ?? opts.config?.inlineThresholdBytes,
+      hotCacheMaxBytes: opts.hotCacheMaxBytes ?? opts.config?.hotCacheMaxBytes,
+    });
+    this.tenantId = this.config.tenantId;
+    this.sql = opts.sql;
+    this.blobs = opts.blobs;
+    this.searchIndex = opts.searchIndex ?? null;
+    this.inlineThreshold = this.config.inlineThresholdBytes;
+    this.cache = new ChunkLru(this.config.hotCacheMaxBytes);
+    this.onWatch = opts.onWatch;
+    this.now = opts.now ?? (() => Date.now());
+    this.bootstrap();
+  }
+
+  private bootstrap(): void {
+    this.sql.exec(MCPFS_SCHEMA_SQL);
+    this.sql.transaction(() => {
+      const defBranch = this.config.defaultBranch;
+      const main = this.sql.first<BranchRow>("SELECT * FROM branches WHERE name = ?", defBranch);
+      if (!main) {
+        const ts = this.now();
+        this.sql.run("INSERT OR IGNORE INTO workspace_meta (key, value) VALUES (?, ?)", "next_ino", "2");
+        this.sql.run("INSERT OR IGNORE INTO workspace_meta (key, value) VALUES (?, ?)", "next_seq", "2");
+        this.sql.run(
+          "INSERT INTO branches (name, parent_id, base_seq, head_seq, created_at, created_by) VALUES (?, NULL, 0, 1, ?, ?)",
+          defBranch,
+          ts,
+          "system",
+        );
+        const created = this.sql.first<BranchRow>("SELECT * FROM branches WHERE name = ?", defBranch)!;
+        this.sql.run(
+          `INSERT INTO inode_revs
+           (branch_id, ino, seq, deleted, mode, uid, gid, size, nlink, version, content_hash, storage, inline_data, symlink_tgt, chunk_count, atime_ms, mtime_ms, ctime_ms)
+           VALUES (?, ?, 1, 0, ?, 0, 0, 0, 2, 1, NULL, 'none', NULL, NULL, 0, ?, ?, ?)`,
+          created.id,
+          ROOT_INO,
+          DEFAULT_DIR_MODE,
+          ts,
+          ts,
+          ts,
+        );
+      }
+    });
+  }
+
+  /* ==================== Sequence, Inode & Branch Chain Primitives ==================== */
+
+  private nextSeq(): number {
+    const row = this.sql.first<{ value: string }>("SELECT value FROM workspace_meta WHERE key = 'next_seq'");
+    const n = row ? Number(row.value) : 2;
+    this.sql.run("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES ('next_seq', ?)", String(n + 1));
+    return n;
+  }
+
+  private nextIno(): number {
+    const row = this.sql.first<{ value: string }>("SELECT value FROM workspace_meta WHERE key = 'next_ino'");
+    const n = row ? Number(row.value) : 2;
+    this.sql.run("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES ('next_ino', ?)", String(n + 1));
+    return n;
+  }
+
+  private blobKey(hash: string): string {
+    return `${this.config.blobKeyPrefix}/${this.tenantId}/blobs/${hash}`;
+  }
+
+  private getBranch(name = this.config.defaultBranch): BranchRow {
+    const row = this.sql.first<BranchRow>("SELECT * FROM branches WHERE name = ?", name);
+    if (!row) throw new PosixError("ENOENT", `branch '${name}' does not exist`);
+    return row;
+  }
+
+  private getBranchById(id: number): BranchRow {
+    const row = this.sql.first<BranchRow>("SELECT * FROM branches WHERE id = ?", id);
+    if (!row) throw new PosixError("ENOENT", `branch id ${id} does not exist`);
+    return row;
+  }
+
+  /** Ordered ancestor slices from tip branch down to root `main`, freezing each parent at `base_seq`. */
+  private branchChain(branch: BranchRow, atSeq?: number): BranchSlice[] {
+    const slices: BranchSlice[] = [];
+    let cur: BranchRow | null = branch;
+    let limit = atSeq ?? branch.head_seq;
+    let guard = 0;
+    while (cur && guard++ < 128) {
+      slices.push({ branchId: cur.id, maxSeq: limit });
+      if (cur.parent_id === null) break;
+      limit = cur.base_seq;
+      cur = this.getBranchById(cur.parent_id);
+    }
+    return slices;
+  }
+
+  private readInodeAt(chain: BranchSlice[], ino: number): InodeRow | null {
+    for (const s of chain) {
+      const row = this.sql.first<InodeRow>(
+        "SELECT * FROM inode_revs WHERE branch_id = ? AND ino = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+        s.branchId,
+        ino,
+        s.maxSeq,
+      );
+      if (row) return row.deleted ? null : row;
+    }
+    return null;
+  }
+
+  private readDentryAt(chain: BranchSlice[], parentIno: number, name: string): number | null {
+    for (const s of chain) {
+      const row = this.sql.first<DentryRow>(
+        "SELECT * FROM dentry_revs WHERE branch_id = ? AND parent_ino = ? AND name = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+        s.branchId,
+        parentIno,
+        name,
+        s.maxSeq,
+      );
+      if (row) return row.deleted || row.child_ino === null ? null : row.child_ino;
+    }
+    return null;
+  }
+
+  /** List all live `(name -> child_ino)` entries in a directory across the overlay branch chain. */
+  private listDirEntriesAt(chain: BranchSlice[], parentIno: number): Map<string, number> {
+    const resolved = new Map<string, number | null>();
+    // Walk from tip to base: first sighting wins (including tombstones!)
+    for (const s of chain) {
+      const rows = this.sql.all<DentryRow>(
+        `SELECT d1.* FROM dentry_revs d1
+         INNER JOIN (
+           SELECT name, MAX(seq) AS max_seq
+           FROM dentry_revs
+           WHERE branch_id = ? AND parent_ino = ? AND seq <= ?
+           GROUP BY name
+         ) d2 ON d1.name = d2.name AND d1.seq = d2.max_seq
+         WHERE d1.branch_id = ? AND d1.parent_ino = ?`,
+        s.branchId,
+        parentIno,
+        s.maxSeq,
+        s.branchId,
+        parentIno,
+      );
+      for (const r of rows) {
+        if (!resolved.has(r.name)) {
+          resolved.set(r.name, r.deleted || r.child_ino === null ? null : r.child_ino);
+        }
+      }
+    }
+    const live = new Map<string, number>();
+    for (const [k, v] of resolved.entries()) {
+      if (v !== null) live.set(k, v);
+    }
+    return live;
+  }
+
+  /** Resolve a path with authentic Linux symlink following & SYMLOOP_MAX loop detection. */
+  private resolveAt(
+    chain: BranchSlice[],
+    rawPath: string,
+    opts?: { followLastSymlink?: boolean; syscall?: string },
+  ): { path: string; ino: number; inode: InodeRow; parentIno: number; name: string } {
+    const followLast = opts?.followLastSymlink ?? true;
+    let curPath = normalizePath(rawPath);
+    let symlinksFollowed = 0;
+
+    while (true) {
+      if (curPath === "/") {
+        const root = this.readInodeAt(chain, ROOT_INO);
+        if (!root) throw new PosixError("ENOENT", "root inode missing", { path: "/", syscall: opts?.syscall });
+        return { path: "/", ino: ROOT_INO, inode: root, parentIno: ROOT_INO, name: "/" };
+      }
+
+      const parts = splitPath(curPath);
+      let curIno = ROOT_INO;
+      let curInode = this.readInodeAt(chain, ROOT_INO)!;
+      let restarted = false;
+
+      for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i]!;
+        const isLast = i === parts.length - 1;
+        if (!isDir(curInode.mode)) {
+          throw new PosixError("ENOTDIR", "not a directory", {
+            path: "/" + parts.slice(0, i + 1).join("/"),
+            syscall: opts?.syscall,
+          });
+        }
+        const childIno = this.readDentryAt(chain, curIno, seg);
+        if (childIno === null) {
+          throw new PosixError("ENOENT", "no such file or directory", {
+            path: curPath,
+            syscall: opts?.syscall,
+          });
+        }
+        const childInode = this.readInodeAt(chain, childIno);
+        if (!childInode) {
+          throw new PosixError("ENOENT", "no such file or directory", {
+            path: curPath,
+            syscall: opts?.syscall,
+          });
+        }
+
+        if (isSymlink(childInode.mode) && (!isLast || followLast)) {
+          symlinksFollowed++;
+          if (symlinksFollowed > this.config.maxSymlinkDepth) {
+            throw new PosixError("ELOOP", "too many levels of symbolic links", {
+              path: rawPath,
+              syscall: opts?.syscall,
+            });
+          }
+          const linkDir = i === 0 ? "/" : "/" + parts.slice(0, i).join("/");
+          const target = resolveSymlinkTarget(linkDir, childInode.symlink_tgt ?? "");
+          const tail = parts.slice(i + 1);
+          curPath = tail.length > 0 ? joinPath(target, ...tail) : target;
+          restarted = true;
+          break;
+        }
+
+        if (isLast) {
+          return { path: curPath, ino: childIno, inode: childInode, parentIno: curIno, name: seg };
+        }
+        curIno = childIno;
+        curInode = childInode;
+      }
+
+      if (!restarted) break;
+    }
+
+    throw new PosixError("ENOENT", "no such file or directory", { path: rawPath, syscall: opts?.syscall });
+  }
+
+  private toStat(row: InodeRow): Stat {
+    return {
+      ino: row.ino,
+      mode: row.mode,
+      modeString: formatMode(row.mode),
+      type: fileTypeOf(row.mode),
+      size: row.size,
+      nlink: row.nlink,
+      uid: row.uid,
+      gid: row.gid,
+      version: row.version,
+      contentHash: row.content_hash,
+      storage: row.storage,
+      chunkCount: row.chunk_count,
+      atimeMs: row.atime_ms,
+      mtimeMs: row.mtime_ms,
+      ctimeMs: row.ctime_ms,
+    };
+  }
+
+  private bumpHeadSeq(branchId: number, seq: number): void {
+    this.sql.run("UPDATE branches SET head_seq = ? WHERE id = ?", seq, branchId);
+  }
+
+  private writeInodeRev(branchId: number, seq: number, row: Omit<InodeRow, "branch_id" | "seq">): void {
+    this.sql.run(
+      `INSERT INTO inode_revs
+       (branch_id, ino, seq, deleted, mode, uid, gid, size, nlink, version, content_hash, storage, inline_data, symlink_tgt, chunk_count, atime_ms, mtime_ms, ctime_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      branchId,
+      row.ino,
+      seq,
+      row.deleted,
+      row.mode,
+      row.uid,
+      row.gid,
+      row.size,
+      row.nlink,
+      row.version,
+      row.content_hash,
+      row.storage,
+      row.inline_data,
+      row.symlink_tgt,
+      row.chunk_count,
+      row.atime_ms,
+      row.mtime_ms,
+      row.ctime_ms,
+    );
+  }
+
+  private writeDentryRev(
+    branchId: number,
+    parentIno: number,
+    name: string,
+    seq: number,
+    childIno: number | null,
+    deleted: number,
+  ): void {
+    this.sql.run(
+      `INSERT INTO dentry_revs (branch_id, parent_ino, name, seq, child_ino, deleted)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      branchId,
+      parentIno,
+      name,
+      seq,
+      childIno,
+      deleted,
+    );
+  }
+
+  private audit(actor: ActorContext, branch: string, op: string, path: string, detail?: string): void {
+    this.sql.run(
+      "INSERT INTO audit_log (ts_ms, agent, branch, op, path, detail) VALUES (?, ?, ?, ?, ?, ?)",
+      this.now(),
+      actor.agent,
+      branch,
+      op,
+      path,
+      detail ?? null,
+    );
+  }
+
+  private emitWatch(
+    seq: number,
+    branch: string,
+    event: WatchEvent["event"],
+    path: string,
+    actor: ActorContext,
+    targetPath?: string,
+  ): void {
+    if (!this.onWatch) return;
+    this.onWatch({
+      seq,
+      tsMs: this.now(),
+      workspace: this.workspaceId,
+      branch,
+      event,
+      path,
+      targetPath,
+      agent: actor.agent,
+    });
+  }
+
+  private checkWriteLock(branchId: number, path: string, actor: ActorContext): void {
+    const ts = this.now();
+    this.sql.run("DELETE FROM locks WHERE expires_at <= ?", ts);
+    const conflict = this.sql.first<{ holder: string; mode: string }>(
+      "SELECT holder, mode FROM locks WHERE branch_id = ? AND path = ? AND holder != ? AND expires_at > ?",
+      branchId,
+      path,
+      actor.agent,
+      ts,
+    );
+    if (conflict) {
+      throw new PosixError("EAGAIN", `file locked (${conflict.mode}) by '${conflict.holder}'`, {
+        path,
+        syscall: "write",
+      });
+    }
+  }
+
+  /* ==================== POSIX Metadata Operations ==================== */
+
+  stat(rawPath: string, opts?: ReadOptions): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "stat" });
+    const chain = this.branchChain(this.getBranch(branchName));
+    const res = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "stat" });
+    return this.toStat(res.inode);
+  }
+
+  lstat(rawPath: string, opts?: ReadOptions): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "lstat" });
+    const chain = this.branchChain(this.getBranch(branchName));
+    const res = this.resolveAt(chain, norm, { followLastSymlink: false, syscall: "lstat" });
+    return this.toStat(res.inode);
+  }
+
+  readlink(rawPath: string, opts?: ReadOptions): string {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "readlink" });
+    const chain = this.branchChain(this.getBranch(branchName));
+    const res = this.resolveAt(chain, norm, { followLastSymlink: false, syscall: "readlink" });
+    if (!isSymlink(res.inode.mode)) {
+      throw new PosixError("EINVAL", "invalid argument (not a symlink)", { path: norm, syscall: "readlink" });
+    }
+    return res.inode.symlink_tgt ?? "";
+  }
+
+  access(rawPath: string, mode: "read" | "write" = "read", opts?: ReadOptions): boolean {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, mode, { path: norm, branch: branchName, syscall: "access" });
+    const chain = this.branchChain(this.getBranch(branchName));
+    this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "access" });
+    return true;
+  }
+
+  readdir(rawPath: string, opts?: ReadOptions): Dirent[] {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "readdir" });
+    const chain = this.branchChain(this.getBranch(branchName));
+    const dir = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "readdir" });
+    if (!isDir(dir.inode.mode)) {
+      throw new PosixError("ENOTDIR", "not a directory", { path: norm, syscall: "readdir" });
+    }
+    const entries = this.listDirEntriesAt(chain, dir.ino);
+    const out: Dirent[] = [];
+    for (const [name, childIno] of entries.entries()) {
+      const child = this.readInodeAt(chain, childIno);
+      if (!child) continue;
+      out.push({
+        name,
+        path: joinPath(norm, name),
+        ino: child.ino,
+        type: fileTypeOf(child.mode),
+        mode: child.mode,
+        modeString: formatMode(child.mode),
+        size: child.size,
+        mtimeMs: child.mtime_ms,
+        version: child.version,
+      });
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    return out;
+  }
+
+  /* ==================== POSIX Directory & Link Mutations ==================== */
+
+  mkdir(
+    rawPath: string,
+    opts?: { branch?: string; recursive?: boolean; mode?: number; actor?: ActorContext },
+  ): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "mkdir" });
+    const dirMode = ((opts?.mode ?? 0o755) & 0o7777) | (DEFAULT_DIR_MODE & S_IFMT);
+
+    let finalSeq = 0;
+    const stat = this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      if (norm === "/") {
+        if (opts?.recursive) return this.toStat(this.readInodeAt(this.branchChain(branch), ROOT_INO)!);
+        throw new PosixError("EEXIST", "file exists", { path: "/", syscall: "mkdir" });
+      }
+      const parts = splitPath(norm);
+      let parentIno = ROOT_INO;
+      let lastCreated: InodeRow | null = null;
+      const ts = this.now();
+
+      for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i]!;
+        const isLast = i === parts.length - 1;
+        const partialPath = "/" + parts.slice(0, i + 1).join("/");
+        const chain = this.branchChain(this.getBranchById(branch.id));
+        const existingIno = this.readDentryAt(chain, parentIno, seg);
+
+        if (existingIno !== null) {
+          const existing = this.readInodeAt(chain, existingIno)!;
+          if (isLast) {
+            if (opts?.recursive && isDir(existing.mode)) {
+              return this.toStat(existing);
+            }
+            throw new PosixError("EEXIST", "file exists", { path: partialPath, syscall: "mkdir" });
+          }
+          if (!isDir(existing.mode)) {
+            throw new PosixError("ENOTDIR", "not a directory", { path: partialPath, syscall: "mkdir" });
+          }
+          parentIno = existingIno;
+          continue;
+        }
+
+        if (!isLast && !opts?.recursive) {
+          throw new PosixError("ENOENT", "no such file or directory", { path: partialPath, syscall: "mkdir" });
+        }
+
+        const seq = this.nextSeq();
+        finalSeq = seq;
+        const ino = this.nextIno();
+        const row: Omit<InodeRow, "branch_id" | "seq"> = {
+          ino,
+          deleted: 0,
+          mode: dirMode,
+          uid: actor.uid ?? 0,
+          gid: actor.gid ?? 0,
+          size: 0,
+          nlink: 2,
+          version: 1,
+          content_hash: null,
+          storage: "none",
+          inline_data: null,
+          symlink_tgt: null,
+          chunk_count: 0,
+          atime_ms: ts,
+          mtime_ms: ts,
+          ctime_ms: ts,
+        };
+        this.writeInodeRev(branch.id, seq, row);
+        this.writeDentryRev(branch.id, parentIno, seg, seq, ino, 0);
+        // Bump parent directory mtime & nlink
+        const parentRow = this.readInodeAt(chain, parentIno)!;
+        this.writeInodeRev(branch.id, seq, {
+          ...parentRow,
+          nlink: parentRow.nlink + 1,
+          mtime_ms: ts,
+          ctime_ms: ts,
+          version: parentRow.version + 1,
+        });
+        this.bumpHeadSeq(branch.id, seq);
+        parentIno = ino;
+        lastCreated = { ...row, branch_id: branch.id, seq };
+      }
+
+      this.audit(actor, branchName, "mkdir", norm);
+      return this.toStat(lastCreated!);
+    });
+
+    if (finalSeq > 0) this.emitWatch(finalSeq, branchName, "CREATE", norm, actor);
+    return stat;
+  }
+
+  rmdir(rawPath: string, opts?: { branch?: string; actor?: ActorContext }): void {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "rmdir" });
+    if (norm === "/") throw new PosixError("EINVAL", "cannot remove root directory", { path: "/", syscall: "rmdir" });
+
+    let seq = 0;
+    this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const target = this.resolveAt(chain, norm, { followLastSymlink: false, syscall: "rmdir" });
+      if (!isDir(target.inode.mode)) {
+        throw new PosixError("ENOTDIR", "not a directory", { path: norm, syscall: "rmdir" });
+      }
+      const children = this.listDirEntriesAt(chain, target.ino);
+      if (children.size > 0) {
+        throw new PosixError("ENOTEMPTY", "directory not empty", { path: norm, syscall: "rmdir" });
+      }
+      seq = this.nextSeq();
+      const ts = this.now();
+      this.writeDentryRev(branch.id, target.parentIno, target.name, seq, null, 1);
+      this.writeInodeRev(branch.id, seq, { ...target.inode, deleted: 1, nlink: 0, ctime_ms: ts });
+      const parentRow = this.readInodeAt(chain, target.parentIno)!;
+      this.writeInodeRev(branch.id, seq, {
+        ...parentRow,
+        nlink: Math.max(2, parentRow.nlink - 1),
+        mtime_ms: ts,
+        ctime_ms: ts,
+        version: parentRow.version + 1,
+      });
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "rmdir", norm);
+    });
+
+    this.emitWatch(seq, branchName, "DELETE", norm, actor);
+    if (this.searchIndex) {
+      void this.searchIndex.remove(this.workspaceId, branchName, norm).catch(() => {});
+    }
+  }
+
+  unlink(rawPath: string, opts?: { branch?: string; actor?: ActorContext }): void {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "unlink" });
+    if (norm === "/") throw new PosixError("EISDIR", "is a directory", { path: "/", syscall: "unlink" });
+
+    let seq = 0;
+    this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      this.checkWriteLock(branch.id, norm, actor);
+      const chain = this.branchChain(branch);
+      const target = this.resolveAt(chain, norm, { followLastSymlink: false, syscall: "unlink" });
+      if (isDir(target.inode.mode)) {
+        throw new PosixError("EISDIR", "illegal operation on a directory", { path: norm, syscall: "unlink" });
+      }
+      seq = this.nextSeq();
+      const ts = this.now();
+      this.writeDentryRev(branch.id, target.parentIno, target.name, seq, null, 1);
+      const nextLinks = Math.max(0, target.inode.nlink - 1);
+      this.writeInodeRev(branch.id, seq, {
+        ...target.inode,
+        nlink: nextLinks,
+        deleted: nextLinks === 0 ? 1 : 0,
+        ctime_ms: ts,
+        version: target.inode.version + 1,
+      });
+      const parentRow = this.readInodeAt(chain, target.parentIno)!;
+      this.writeInodeRev(branch.id, seq, {
+        ...parentRow,
+        mtime_ms: ts,
+        ctime_ms: ts,
+        version: parentRow.version + 1,
+      });
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "unlink", norm);
+    });
+
+    this.emitWatch(seq, branchName, "DELETE", norm, actor);
+    if (this.searchIndex) {
+      void this.searchIndex.remove(this.workspaceId, branchName, norm).catch(() => {});
+    }
+  }
+
+  rm(rawPath: string, opts?: { branch?: string; recursive?: boolean; force?: boolean; actor?: ActorContext }): void {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "rm" });
+
+    let stat: Stat;
+    try {
+      stat = this.lstat(norm, { branch: branchName, actor });
+    } catch (e) {
+      if (opts?.force && e instanceof PosixError && e.code === "ENOENT") return;
+      throw e;
+    }
+
+    if (stat.type !== "dir") {
+      this.unlink(norm, { branch: branchName, actor });
+      return;
+    }
+    if (!opts?.recursive) {
+      this.rmdir(norm, { branch: branchName, actor });
+      return;
+    }
+    for (const child of this.readdir(norm, { branch: branchName, actor })) {
+      this.rm(child.path, opts);
+    }
+    if (norm !== "/") this.rmdir(norm, { branch: branchName, actor });
+  }
+
+  symlink(target: string, linkPath: string, opts?: { branch?: string; actor?: ActorContext }): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(linkPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "symlink" });
+    if (norm === "/") throw new PosixError("EEXIST", "file exists", { path: "/", syscall: "symlink" });
+
+    let seq = 0;
+    const st = this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const parent = this.resolveAt(chain, dirname(norm), { followLastSymlink: true, syscall: "symlink" });
+      if (!isDir(parent.inode.mode)) {
+        throw new PosixError("ENOTDIR", "not a directory", { path: dirname(norm), syscall: "symlink" });
+      }
+      const name = basename(norm);
+      if (this.readDentryAt(chain, parent.ino, name) !== null) {
+        throw new PosixError("EEXIST", "file exists", { path: norm, syscall: "symlink" });
+      }
+      seq = this.nextSeq();
+      const ino = this.nextIno();
+      const ts = this.now();
+      const row: Omit<InodeRow, "branch_id" | "seq"> = {
+        ino,
+        deleted: 0,
+        mode: DEFAULT_LINK_MODE,
+        uid: actor.uid ?? 0,
+        gid: actor.gid ?? 0,
+        size: UTF8_ENC.encode(target).byteLength,
+        nlink: 1,
+        version: 1,
+        content_hash: null,
+        storage: "none",
+        inline_data: null,
+        symlink_tgt: target,
+        chunk_count: 0,
+        atime_ms: ts,
+        mtime_ms: ts,
+        ctime_ms: ts,
+      };
+      this.writeInodeRev(branch.id, seq, row);
+      this.writeDentryRev(branch.id, parent.ino, name, seq, ino, 0);
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "symlink", norm, `-> ${target}`);
+      return this.toStat({ ...row, branch_id: branch.id, seq });
+    });
+
+    this.emitWatch(seq, branchName, "CREATE", norm, actor, target);
+    return st;
+  }
+
+  link(existingPath: string, newPath: string, opts?: { branch?: string; actor?: ActorContext }): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const srcNorm = normalizePath(existingPath);
+    const dstNorm = normalizePath(newPath);
+    assertAccess(actor, "read", { path: srcNorm, branch: branchName, syscall: "link" });
+    assertAccess(actor, "write", { path: dstNorm, branch: branchName, syscall: "link" });
+
+    let seq = 0;
+    const st = this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const src = this.resolveAt(chain, srcNorm, { followLastSymlink: false, syscall: "link" });
+      if (isDir(src.inode.mode)) {
+        throw new PosixError("EACCES", "hard link not allowed for directory", { path: srcNorm, syscall: "link" });
+      }
+      const parent = this.resolveAt(chain, dirname(dstNorm), { followLastSymlink: true, syscall: "link" });
+      if (!isDir(parent.inode.mode)) {
+        throw new PosixError("ENOTDIR", "not a directory", { path: dirname(dstNorm), syscall: "link" });
+      }
+      const name = basename(dstNorm);
+      if (this.readDentryAt(chain, parent.ino, name) !== null) {
+        throw new PosixError("EEXIST", "file exists", { path: dstNorm, syscall: "link" });
+      }
+      seq = this.nextSeq();
+      const ts = this.now();
+      const updated: Omit<InodeRow, "branch_id" | "seq"> = {
+        ...src.inode,
+        nlink: src.inode.nlink + 1,
+        ctime_ms: ts,
+        version: src.inode.version + 1,
+      };
+      this.writeInodeRev(branch.id, seq, updated);
+      this.writeDentryRev(branch.id, parent.ino, name, seq, src.ino, 0);
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "link", dstNorm, `hardlink -> ${srcNorm}`);
+      return this.toStat({ ...updated, branch_id: branch.id, seq });
+    });
+
+    this.emitWatch(seq, branchName, "CREATE", dstNorm, actor);
+    return st;
+  }
+
+  rename(oldPath: string, newPath: string, opts?: { branch?: string; actor?: ActorContext }): void {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const srcNorm = normalizePath(oldPath);
+    const dstNorm = normalizePath(newPath);
+    assertAccess(actor, "write", { path: srcNorm, branch: branchName, syscall: "rename" });
+    assertAccess(actor, "write", { path: dstNorm, branch: branchName, syscall: "rename" });
+    if (srcNorm === dstNorm) return;
+    if (srcNorm === "/" || dstNorm === "/") {
+      throw new PosixError("EINVAL", "cannot rename root directory", { path: srcNorm, syscall: "rename" });
+    }
+    if (dstNorm.startsWith(`${srcNorm}/`)) {
+      throw new PosixError("EINVAL", "cannot move directory into itself", { path: dstNorm, syscall: "rename" });
+    }
+
+    let seq = 0;
+    this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      this.checkWriteLock(branch.id, srcNorm, actor);
+      this.checkWriteLock(branch.id, dstNorm, actor);
+      const chain = this.branchChain(branch);
+      const src = this.resolveAt(chain, srcNorm, { followLastSymlink: false, syscall: "rename" });
+      const dstParent = this.resolveAt(chain, dirname(dstNorm), { followLastSymlink: true, syscall: "rename" });
+      if (!isDir(dstParent.inode.mode)) {
+        throw new PosixError("ENOTDIR", "not a directory", { path: dirname(dstNorm), syscall: "rename" });
+      }
+      const dstName = basename(dstNorm);
+      const existingDstIno = this.readDentryAt(chain, dstParent.ino, dstName);
+      seq = this.nextSeq();
+      const ts = this.now();
+
+      if (existingDstIno !== null && existingDstIno !== src.ino) {
+        const existingDst = this.readInodeAt(chain, existingDstIno)!;
+        if (isDir(existingDst.mode) && !isDir(src.inode.mode)) {
+          throw new PosixError("EISDIR", "cannot overwrite directory with non-directory", {
+            path: dstNorm,
+            syscall: "rename",
+          });
+        }
+        if (!isDir(existingDst.mode) && isDir(src.inode.mode)) {
+          throw new PosixError("ENOTDIR", "cannot overwrite non-directory with directory", {
+            path: dstNorm,
+            syscall: "rename",
+          });
+        }
+        if (isDir(existingDst.mode) && this.listDirEntriesAt(chain, existingDstIno).size > 0) {
+          throw new PosixError("ENOTEMPTY", "directory not empty", { path: dstNorm, syscall: "rename" });
+        }
+        const remLinks = Math.max(0, existingDst.nlink - 1);
+        this.writeInodeRev(branch.id, seq, {
+          ...existingDst,
+          nlink: remLinks,
+          deleted: remLinks === 0 || isDir(existingDst.mode) ? 1 : 0,
+          ctime_ms: ts,
+        });
+      }
+
+      this.writeDentryRev(branch.id, src.parentIno, src.name, seq, null, 1);
+      this.writeDentryRev(branch.id, dstParent.ino, dstName, seq, src.ino, 0);
+      this.writeInodeRev(branch.id, seq, {
+        ...src.inode,
+        ctime_ms: ts,
+        version: src.inode.version + 1,
+      });
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "rename", srcNorm, `-> ${dstNorm}`);
+    });
+
+    this.emitWatch(seq, branchName, "RENAME", srcNorm, actor, dstNorm);
+  }
+
+  /** Instant O(1) Copy-on-Write file copy (shares immutable R2 CAS chunks / inline data). */
+  copyFile(srcPath: string, dstPath: string, opts?: WriteOptions): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const srcNorm = normalizePath(srcPath);
+    const dstNorm = normalizePath(dstPath);
+    assertAccess(actor, "read", { path: srcNorm, branch: branchName, syscall: "copyFile" });
+    assertAccess(actor, "write", { path: dstNorm, branch: branchName, syscall: "copyFile" });
+
+    let seq = 0;
+    const st = this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const src = this.resolveAt(chain, srcNorm, { followLastSymlink: true, syscall: "copyFile" });
+      if (!isFile(src.inode.mode)) {
+        throw new PosixError("EISDIR", "source is not a regular file", { path: srcNorm, syscall: "copyFile" });
+      }
+      if (opts?.createParents) this.ensureParentsInTx(branch.id, dirname(dstNorm), actor);
+      const freshChain = this.branchChain(this.getBranchById(branch.id));
+      const dstParent = this.resolveAt(freshChain, dirname(dstNorm), { followLastSymlink: true, syscall: "copyFile" });
+      if (!isDir(dstParent.inode.mode)) {
+        throw new PosixError("ENOTDIR", "not a directory", { path: dirname(dstNorm), syscall: "copyFile" });
+      }
+      const dstName = basename(dstNorm);
+      const existingIno = this.readDentryAt(freshChain, dstParent.ino, dstName);
+      const ts = this.now();
+      seq = this.nextSeq();
+      let targetIno = existingIno;
+      let nextVer = 1;
+      if (existingIno !== null) {
+        const ex = this.readInodeAt(freshChain, existingIno)!;
+        if (isDir(ex.mode)) throw new PosixError("EISDIR", "destination is a directory", { path: dstNorm });
+        nextVer = ex.version + 1;
+      } else {
+        targetIno = this.nextIno();
+      }
+      const row: Omit<InodeRow, "branch_id" | "seq"> = {
+        ino: targetIno!,
+        deleted: 0,
+        mode: opts?.mode ? ((opts.mode & 0o7777) | (DEFAULT_FILE_MODE & S_IFMT)) : src.inode.mode,
+        uid: actor.uid ?? src.inode.uid,
+        gid: actor.gid ?? src.inode.gid,
+        size: src.inode.size,
+        nlink: 1,
+        version: nextVer,
+        content_hash: src.inode.content_hash,
+        storage: src.inode.storage,
+        inline_data: src.inode.inline_data,
+        symlink_tgt: null,
+        chunk_count: src.inode.chunk_count,
+        atime_ms: ts,
+        mtime_ms: ts,
+        ctime_ms: ts,
+      };
+      this.writeInodeRev(branch.id, seq, row);
+      if (existingIno === null) this.writeDentryRev(branch.id, dstParent.ino, dstName, seq, targetIno!, 0);
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "copy", dstNorm, `cow <- ${srcNorm}`);
+      return this.toStat({ ...row, branch_id: branch.id, seq });
+    });
+
+    this.emitWatch(seq, branchName, "CREATE", dstNorm, actor);
+    return st;
+  }
+
+  chmod(rawPath: string, mode: number, opts?: { branch?: string; actor?: ActorContext }): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "chmod" });
+
+    let seq = 0;
+    const st = this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "chmod" });
+      seq = this.nextSeq();
+      const ts = this.now();
+      const nextMode = (target.inode.mode & S_IFMT) | (mode & 0o7777);
+      const updated: Omit<InodeRow, "branch_id" | "seq"> = {
+        ...target.inode,
+        mode: nextMode,
+        ctime_ms: ts,
+        version: target.inode.version + 1,
+      };
+      this.writeInodeRev(branch.id, seq, updated);
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "chmod", norm, `0o${(mode & 0o7777).toString(8)}`);
+      return this.toStat({ ...updated, branch_id: branch.id, seq });
+    });
+
+    this.emitWatch(seq, branchName, "CHMOD", norm, actor);
+    return st;
+  }
+
+  chown(rawPath: string, uid: number, gid: number, opts?: { branch?: string; actor?: ActorContext }): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "chown" });
+
+    return this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "chown" });
+      const seq = this.nextSeq();
+      const ts = this.now();
+      const updated: Omit<InodeRow, "branch_id" | "seq"> = {
+        ...target.inode,
+        uid,
+        gid,
+        ctime_ms: ts,
+        version: target.inode.version + 1,
+      };
+      this.writeInodeRev(branch.id, seq, updated);
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "chown", norm, `${uid}:${gid}`);
+      return this.toStat({ ...updated, branch_id: branch.id, seq });
+    });
+  }
+
+  utimes(rawPath: string, atimeMs: number, mtimeMs: number, opts?: { branch?: string; actor?: ActorContext }): Stat {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "utimes" });
+
+    return this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "utimes" });
+      const seq = this.nextSeq();
+      const updated: Omit<InodeRow, "branch_id" | "seq"> = {
+        ...target.inode,
+        atime_ms: atimeMs,
+        mtime_ms: mtimeMs,
+        ctime_ms: this.now(),
+        version: target.inode.version + 1,
+      };
+      this.writeInodeRev(branch.id, seq, updated);
+      this.bumpHeadSeq(branch.id, seq);
+      return this.toStat({ ...updated, branch_id: branch.id, seq });
+    });
+  }
+
+  /* ==================== POSIX File Read / Write / Range / Edit ==================== */
+
+  private ensureParentsInTx(branchId: number, dirPath: string, actor: ActorContext): void {
+    if (dirPath === "/") return;
+    const parts = splitPath(dirPath);
+    let parentIno = ROOT_INO;
+    const ts = this.now();
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i]!;
+      const chain = this.branchChain(this.getBranchById(branchId));
+      const existing = this.readDentryAt(chain, parentIno, seg);
+      if (existing !== null) {
+        const node = this.readInodeAt(chain, existing)!;
+        if (!isDir(node.mode)) {
+          throw new PosixError("ENOTDIR", "not a directory", { path: "/" + parts.slice(0, i + 1).join("/") });
+        }
+        parentIno = existing;
+        continue;
+      }
+      const seq = this.nextSeq();
+      const ino = this.nextIno();
+      this.writeInodeRev(branchId, seq, {
+        ino,
+        deleted: 0,
+        mode: DEFAULT_DIR_MODE,
+        uid: actor.uid ?? 0,
+        gid: actor.gid ?? 0,
+        size: 0,
+        nlink: 2,
+        version: 1,
+        content_hash: null,
+        storage: "none",
+        inline_data: null,
+        symlink_tgt: null,
+        chunk_count: 0,
+        atime_ms: ts,
+        mtime_ms: ts,
+        ctime_ms: ts,
+      });
+      this.writeDentryRev(branchId, parentIno, seg, seq, ino, 0);
+      this.bumpHeadSeq(branchId, seq);
+      parentIno = ino;
+    }
+  }
+
+  /**
+   * Blob-first crash-safe write path:
+   *  1. For files <= inlineThreshold (16 KiB): hash in memory & store inline in SQLite (0 R2 calls).
+   *  2. For files > inlineThreshold: split via FastCDC, skip chunks already in `blobs`,
+   *     upload ONLY missing chunks to R2 with conditional `onlyIfAbsent` write.
+   *  3. Commit inode + dentry + chunk manifest + `blobs` rows atomically in 1 SQLite tx,
+   *     verifying `expectedVersion` (optimistic concurrency -> EAGAIN).
+   */
+  async writeFile(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "write" });
+    if (norm === "/") throw new PosixError("EISDIR", "cannot write to root directory", { path: "/", syscall: "write" });
+
+    const data = typeof content === "string" ? UTF8_ENC.encode(content) : content;
+    const isInline = data.byteLength <= this.inlineThreshold;
+
+    let contentHash: string;
+    let chunkRecords: { ord: number; hash: string; offset: number; length: number; r2Key: string }[] = [];
+
+    if (isInline) {
+      contentHash = await sha256Hex(data);
+    } else {
+      const cdc = await chunkAndHash(data, {
+        minSize: this.config.cdcMinSize,
+        avgSize: this.config.cdcAvgSize,
+        maxSize: this.config.cdcMaxSize,
+      });
+      contentHash = cdc.contentHash;
+      // Check which chunks are already present in tenant CAS -> upload only missing chunks!
+      const missing = cdc.chunks.filter((c) => {
+        const hit = this.sql.first<{ hash: string }>("SELECT hash FROM blobs WHERE hash = ?", c.hash);
+        return !hit;
+      });
+      // Deduplicate within the same file too (e.g. repeated zero blocks)
+      const uniqueMissing = new Map<string, Uint8Array>();
+      for (const c of missing) {
+        if (!uniqueMissing.has(c.hash)) uniqueMissing.set(c.hash, c.data);
+      }
+      await Promise.all(
+        [...uniqueMissing.entries()].map(async ([hash, bytes]) => {
+          const key = this.blobKey(hash);
+          await this.blobs.put(key, bytes, { onlyIfAbsent: true });
+          this.cache.set(hash, new Uint8Array(bytes));
+        }),
+      );
+      chunkRecords = cdc.chunks.map((c, ord) => ({
+        ord,
+        hash: c.hash,
+        offset: c.offset,
+        length: c.length,
+        r2Key: this.blobKey(c.hash),
+      }));
+    }
+
+    let finalSeq = 0;
+    let isCreate = false;
+
+    const stat = this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      this.checkWriteLock(branch.id, norm, actor);
+      if (opts?.createParents) this.ensureParentsInTx(branch.id, dirname(norm), actor);
+
+      const chain = this.branchChain(this.getBranchById(branch.id));
+      const parent = this.resolveAt(chain, dirname(norm), { followLastSymlink: true, syscall: "write" });
+      if (!isDir(parent.inode.mode)) {
+        throw new PosixError("ENOTDIR", "not a directory", { path: dirname(norm), syscall: "write" });
+      }
+      const name = basename(norm);
+      const existingIno = this.readDentryAt(chain, parent.ino, name);
+      let targetIno: number;
+      let prevInode: InodeRow | null = null;
+
+      if (existingIno !== null) {
+        const resolvedTarget = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "write" });
+        if (isDir(resolvedTarget.inode.mode)) {
+          throw new PosixError("EISDIR", "illegal operation on a directory", { path: norm, syscall: "write" });
+        }
+        prevInode = resolvedTarget.inode;
+        targetIno = resolvedTarget.ino;
+      } else {
+        isCreate = true;
+        targetIno = this.nextIno();
+      }
+
+      if (opts?.expectedVersion !== undefined) {
+        const curVer = prevInode?.version ?? 0;
+        if (curVer !== opts.expectedVersion) {
+          throw new PosixError(
+            "EAGAIN",
+            `version conflict: expected ${opts.expectedVersion}, actual ${curVer}`,
+            { path: norm, syscall: "write" },
+          );
+        }
+      }
+
+      const ts = this.now();
+      const seq = this.nextSeq();
+      finalSeq = seq;
+
+      // Register newly uploaded blobs & manifest inside the same atomic SQLite transaction
+      if (!isInline) {
+        for (const c of chunkRecords) {
+          this.sql.run(
+            "INSERT OR IGNORE INTO blobs (hash, size, r2_key, created_at) VALUES (?, ?, ?, ?)",
+            c.hash,
+            c.length,
+            c.r2Key,
+            ts,
+          );
+          this.sql.run(
+            `INSERT OR IGNORE INTO file_manifests (content_hash, ord, chunk_hash, offset_bytes, length_bytes)
+             VALUES (?, ?, ?, ?, ?)`,
+            contentHash,
+            c.ord,
+            c.hash,
+            c.offset,
+            c.length,
+          );
+        }
+      }
+
+      const mode = prevInode
+        ? prevInode.mode
+        : ((opts?.mode ?? 0o644) & 0o7777) | (DEFAULT_FILE_MODE & S_IFMT);
+
+      const nextRow: Omit<InodeRow, "branch_id" | "seq"> = {
+        ino: targetIno,
+        deleted: 0,
+        mode,
+        uid: prevInode?.uid ?? actor.uid ?? 0,
+        gid: prevInode?.gid ?? actor.gid ?? 0,
+        size: data.byteLength,
+        nlink: prevInode?.nlink ?? 1,
+        version: (prevInode?.version ?? 0) + 1,
+        content_hash: contentHash,
+        storage: isInline ? "inline" : "cas",
+        inline_data: isInline ? new Uint8Array(data) : null,
+        symlink_tgt: null,
+        chunk_count: isInline ? 0 : chunkRecords.length,
+        atime_ms: ts,
+        mtime_ms: ts,
+        ctime_ms: ts,
+      };
+
+      this.writeInodeRev(branch.id, seq, nextRow);
+      if (isCreate) {
+        this.writeDentryRev(branch.id, parent.ino, name, seq, targetIno, 0);
+        this.writeInodeRev(branch.id, seq, {
+          ...parent.inode,
+          mtime_ms: ts,
+          ctime_ms: ts,
+          version: parent.inode.version + 1,
+        });
+      }
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "write", norm, `${data.byteLength}B (${isInline ? "inline" : `${chunkRecords.length} chunks`})`);
+      return this.toStat({ ...nextRow, branch_id: branch.id, seq });
+    });
+
+    this.emitWatch(finalSeq, branchName, isCreate ? "CREATE" : "MODIFY", norm, actor);
+    // Best-effort sync to optional D1/SQLite FTS5 search index for UTF-8 text files
+    if (this.searchIndex && data.byteLength <= this.config.maxIndexBytes) {
+      const probe = data.subarray(0, Math.min(data.byteLength, 4096));
+      if (!probe.includes(0)) {
+        const text = UTF8_DEC.decode(data);
+        const titleLine = text.match(/^#\s+(.+)$/m)?.[1]?.trim() ?? basename(norm);
+        await this.searchIndex
+          .upsert({
+            workspace: this.workspaceId,
+            branch: branchName,
+            path: norm,
+            title: titleLine,
+            content: text,
+            contentHash,
+            size: data.byteLength,
+            mtimeMs: stat.mtimeMs,
+          })
+          .catch(() => { /* index sync never blocks durable VFS commit */ });
+      }
+    }
+    return stat;
+  }
+
+  private async materializeInode(inode: InodeRow, offset = 0, length?: number): Promise<Uint8Array> {
+    if (inode.size === 0 || offset >= inode.size) return new Uint8Array(0);
+    const end = length !== undefined ? Math.min(inode.size, offset + Math.max(0, length)) : inode.size;
+    if (end <= offset) return new Uint8Array(0);
+
+    if (inode.storage === "inline") {
+      const buf = inode.inline_data ?? new Uint8Array(0);
+      return new Uint8Array(buf.subarray(offset, end));
+    }
+
+    if (inode.storage === "cas" && inode.content_hash) {
+      const manifest = this.sql.all<ManifestRow>(
+        "SELECT * FROM file_manifests WHERE content_hash = ? ORDER BY ord ASC",
+        inode.content_hash,
+      );
+      // Only read chunks that overlap [offset, end) — true byte-range efficiency!
+      const overlapping = manifest.filter(
+        (m) => m.offset_bytes + m.length_bytes > offset && m.offset_bytes < end,
+      );
+      const fetched = await Promise.all(
+        overlapping.map(async (m) => {
+          const cached = this.cache.get(m.chunk_hash);
+          if (cached) return { m, data: cached };
+          const raw = await this.blobs.get(this.blobKey(m.chunk_hash));
+          if (!raw) throw new PosixError("ENOENT", `missing CAS blob '${m.chunk_hash}'`, { syscall: "read" });
+          this.cache.set(m.chunk_hash, raw);
+          return { m, data: raw };
+        }),
+      );
+      const out = new Uint8Array(end - offset);
+      for (const { m, data } of fetched) {
+        const sliceStart = Math.max(0, offset - m.offset_bytes);
+        const sliceEnd = Math.min(m.length_bytes, end - m.offset_bytes);
+        const destOffset = Math.max(0, m.offset_bytes - offset);
+        out.set(data.subarray(sliceStart, sliceEnd), destOffset);
+      }
+      return out;
+    }
+
+    return new Uint8Array(0);
+  }
+
+  async readFile(rawPath: string, opts?: ReadOptions): Promise<Uint8Array> {
+    return this.pread(rawPath, 0, undefined, opts);
+  }
+
+  async readText(rawPath: string, opts?: ReadOptions): Promise<string> {
+    return UTF8_DEC.decode(await this.readFile(rawPath, opts));
+  }
+
+  async pread(rawPath: string, offset: number, length?: number, opts?: ReadOptions): Promise<Uint8Array> {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "read" });
+    const chain = this.branchChain(this.getBranch(branchName));
+    const res = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "read" });
+    if (isDir(res.inode.mode)) {
+      throw new PosixError("EISDIR", "illegal operation on a directory", { path: norm, syscall: "read" });
+    }
+    return this.materializeInode(res.inode, Math.max(0, offset), length);
+  }
+
+  async pwrite(rawPath: string, chunk: Uint8Array, offset: number, opts?: WriteOptions): Promise<Stat> {
+    if (offset < 0) throw new PosixError("EINVAL", "negative offset", { path: rawPath, syscall: "pwrite" });
+    let existing: Uint8Array = new Uint8Array(0);
+    try {
+      existing = await this.readFile(rawPath, opts);
+    } catch (e) {
+      if (!(e instanceof PosixError && e.code === "ENOENT")) throw e;
+    }
+    const nextLen = Math.max(existing.byteLength, offset + chunk.byteLength);
+    const merged = new Uint8Array(nextLen);
+    merged.set(existing, 0);
+    merged.set(chunk, offset);
+    return this.writeFile(rawPath, merged, opts);
+  }
+
+  async appendFile(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
+    const chunk = typeof content === "string" ? UTF8_ENC.encode(content) : content;
+    let existing: Uint8Array = new Uint8Array(0);
+    try {
+      existing = await this.readFile(rawPath, opts);
+    } catch (e) {
+      if (!(e instanceof PosixError && e.code === "ENOENT")) throw e;
+    }
+    const next = new Uint8Array(existing.byteLength + chunk.byteLength);
+    next.set(existing, 0);
+    next.set(chunk, existing.byteLength);
+    return this.writeFile(rawPath, next, opts);
+  }
+
+  async truncate(rawPath: string, length = 0, opts?: WriteOptions): Promise<Stat> {
+    if (length < 0) throw new PosixError("EINVAL", "negative length", { path: rawPath, syscall: "truncate" });
+    const cur = await this.readFile(rawPath, opts);
+    const next = new Uint8Array(length);
+    next.set(cur.subarray(0, Math.min(cur.byteLength, length)), 0);
+    return this.writeFile(rawPath, next, opts);
+  }
+
+  /** Atomic search-and-replace patch inside a text file (with optimistic version guard). */
+  async editFile(
+    rawPath: string,
+    oldString: string,
+    newString: string,
+    opts?: WriteOptions & { replaceAll?: boolean },
+  ): Promise<{ stat: Stat; replacements: number }> {
+    const st = this.stat(rawPath, opts);
+    const text = await this.readText(rawPath, opts);
+    if (!oldString || !text.includes(oldString)) {
+      throw new PosixError("EINVAL", "target text not found in file", { path: rawPath, syscall: "edit" });
+    }
+    let replacements = 0;
+    let updated: string;
+    if (opts?.replaceAll) {
+      const parts = text.split(oldString);
+      replacements = parts.length - 1;
+      updated = parts.join(newString);
+    } else {
+      replacements = 1;
+      updated = text.replace(oldString, newString);
+    }
+    const nextStat = await this.writeFile(rawPath, updated, {
+      ...opts,
+      expectedVersion: opts?.expectedVersion ?? st.version,
+    });
+    return { stat: nextStat, replacements };
+  }
+
+  /* ==================== Linux Search Tools: find, glob, grep, tree ==================== */
+
+  private walkAt(
+    chain: BranchSlice[],
+    dirPath: string,
+    dirIno: number,
+    out: { path: string; inode: InodeRow }[],
+    maxDepth = 64,
+    depth = 0,
+  ): void {
+    if (depth > maxDepth) return;
+    const entries = this.listDirEntriesAt(chain, dirIno);
+    const sortedNames = [...entries.keys()].sort();
+    for (const name of sortedNames) {
+      const childIno = entries.get(name)!;
+      const child = this.readInodeAt(chain, childIno);
+      if (!child) continue;
+      const p = joinPath(dirPath, name);
+      out.push({ path: p, inode: child });
+      if (isDir(child.mode)) {
+        this.walkAt(chain, p, childIno, out, maxDepth, depth + 1);
+      }
+    }
+  }
+
+  find(
+    rootPath = "/",
+    opts?: ReadOptions & { pattern?: string; type?: "file" | "dir" | "symlink"; maxDepth?: number },
+  ): Dirent[] {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rootPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "find" });
+    const chain = this.branchChain(this.getBranch(branchName));
+    const start = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "find" });
+    if (!isDir(start.inode.mode)) {
+      throw new PosixError("ENOTDIR", "not a directory", { path: norm, syscall: "find" });
+    }
+    const visited: { path: string; inode: InodeRow }[] = [];
+    this.walkAt(chain, norm, start.ino, visited, opts?.maxDepth ?? 64);
+    const re = opts?.pattern ? globToRegExp(opts.pattern) : null;
+
+    return visited
+      .filter(({ path, inode }) => {
+        if (opts?.type && fileTypeOf(inode.mode) !== opts.type) return false;
+        if (re && !re.test(path)) return false;
+        return true;
+      })
+      .map(({ path, inode }) => ({
+        name: basename(path),
+        path,
+        ino: inode.ino,
+        type: fileTypeOf(inode.mode),
+        mode: inode.mode,
+        modeString: formatMode(inode.mode),
+        size: inode.size,
+        mtimeMs: inode.mtime_ms,
+        version: inode.version,
+      }));
+  }
+
+  async grep(
+    pattern: string,
+    opts?: ReadOptions & {
+      rootPath?: string;
+      glob?: string;
+      ignoreCase?: boolean;
+      maxMatches?: number;
+    },
+  ): Promise<GrepMatch[]> {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const root = normalizePath(opts?.rootPath ?? "/");
+    assertAccess(actor, "read", { path: root, branch: branchName, syscall: "grep" });
+
+    const flags = opts?.ignoreCase ? "gi" : "g";
+    let regex: RegExp;
+    try {
+      regex = new RegExp(pattern, flags);
+    } catch {
+      throw new PosixError("EINVAL", `invalid regex pattern '${pattern}'`, { syscall: "grep" });
+    }
+
+    const files = this.find(root, { branch: branchName, actor, type: "file", pattern: opts?.glob });
+    const limit = opts?.maxMatches ?? 200;
+    const matches: GrepMatch[] = [];
+
+    for (const f of files) {
+      if (matches.length >= limit) break;
+      const bytes = await this.readFile(f.path, { branch: branchName, actor });
+      // Skip binary blobs (null byte in first 4 KiB)
+      const probe = bytes.subarray(0, Math.min(bytes.byteLength, 4096));
+      if (probe.includes(0)) continue;
+      const lines = UTF8_DEC.decode(bytes).split("\n");
+      for (let ln = 0; ln < lines.length && matches.length < limit; ln++) {
+        const line = lines[ln]!;
+        regex.lastIndex = 0;
+        const m = regex.exec(line);
+        if (m) {
+          matches.push({
+            path: f.path,
+            line: ln + 1,
+            column: m.index + 1,
+            text: line.length > 240 ? `${line.slice(0, 240)}...` : line,
+          });
+        }
+      }
+    }
+    return matches;
+  }
+
+  tree(rootPath = "/", opts?: ReadOptions & { maxDepth?: number }): string {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rootPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "tree" });
+    const chain = this.branchChain(this.getBranch(branchName));
+    const start = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "tree" });
+    if (!isDir(start.inode.mode)) return norm;
+
+    const lines = [norm];
+    const maxDepth = opts?.maxDepth ?? 8;
+
+    const render = (ino: number, prefix: string, depth: number) => {
+      if (depth >= maxDepth) return;
+      const entries = [...this.listDirEntriesAt(chain, ino).entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      entries.forEach(([name, childIno], idx) => {
+        const last = idx === entries.length - 1;
+        const child = this.readInodeAt(chain, childIno);
+        if (!child) return;
+        const connector = last ? "└── " : "├── ";
+        const suffix = isDir(child.mode) ? "/" : isSymlink(child.mode) ? ` -> ${child.symlink_tgt}` : "";
+        lines.push(`${prefix}${connector}${name}${suffix}`);
+        if (isDir(child.mode)) {
+          render(childIno, prefix + (last ? "    " : "│   "), depth + 1);
+        }
+      });
+    };
+    render(start.ino, "", 0);
+    return lines.join("\n");
+  }
+
+  /* ==================== O(1) CoW Forking, Snapshots, Rollback, Diff & 3-Way Merge ==================== */
+
+  /** O(1) Copy-on-Write workspace branch fork — 1 SQLite INSERT, zero copied files or R2 blobs. */
+  fork(sourceBranch: string, newBranch: string, opts?: { actor?: ActorContext }): BranchInfo {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    assertAccess(actor, "write", { branch: sourceBranch, syscall: "fork" });
+    if (!/^[a-zA-Z0-9._/-]{1,80}$/.test(newBranch)) {
+      throw new PosixError("EINVAL", `invalid branch name '${newBranch}'`, { syscall: "fork" });
+    }
+
+    const info = this.sql.transaction(() => {
+      const src = this.getBranch(sourceBranch);
+      const exists = this.sql.first<BranchRow>("SELECT * FROM branches WHERE name = ?", newBranch);
+      if (exists) throw new PosixError("EEXIST", `branch '${newBranch}' already exists`, { syscall: "fork" });
+
+      const ts = this.now();
+      this.sql.run(
+        "INSERT INTO branches (name, parent_id, base_seq, head_seq, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
+        newBranch,
+        src.id,
+        src.head_seq,
+        src.head_seq,
+        ts,
+        actor.agent,
+      );
+      const created = this.getBranch(newBranch);
+      this.audit(actor, newBranch, "fork", "/", `from ${sourceBranch}@${src.head_seq}`);
+      return {
+        id: created.id,
+        name: created.name,
+        parentBranch: sourceBranch,
+        baseSeq: created.base_seq,
+        headSeq: created.head_seq,
+        createdAtMs: created.created_at,
+        createdBy: created.created_by,
+      };
+    });
+
+    this.emitWatch(info.headSeq, newBranch, "FORK", "/", actor, sourceBranch);
+    return info;
+  }
+
+  listBranches(): BranchInfo[] {
+    const rows = this.sql.all<BranchRow>("SELECT * FROM branches ORDER BY id ASC");
+    const byId = new Map(rows.map((r) => [r.id, r.name]));
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      parentBranch: r.parent_id !== null ? (byId.get(r.parent_id) ?? null) : null,
+      baseSeq: r.base_seq,
+      headSeq: r.head_seq,
+      createdAtMs: r.created_at,
+      createdBy: r.created_by,
+    }));
+  }
+
+  deleteBranch(name: string, opts?: { actor?: ActorContext }): void {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    assertAccess(actor, "write", { branch: name, syscall: "deleteBranch" });
+    if (name === this.config.defaultBranch) throw new PosixError("EINVAL", `cannot delete default branch '${name}'`, { syscall: "deleteBranch" });
+
+    this.sql.transaction(() => {
+      const b = this.getBranch(name);
+      const child = this.sql.first<{ id: number }>("SELECT id FROM branches WHERE parent_id = ? LIMIT 1", b.id);
+      if (child) {
+        throw new PosixError("ENOTEMPTY", `branch '${name}' has child forks`, { syscall: "deleteBranch" });
+      }
+      const snap = this.sql.first<{ name: string }>("SELECT name FROM snapshots WHERE branch_id = ? LIMIT 1", b.id);
+      if (snap) {
+        throw new PosixError("ENOTEMPTY", `branch '${name}' is referenced by snapshot '${snap.name}'`, {
+          syscall: "deleteBranch",
+        });
+      }
+      this.sql.run("DELETE FROM locks WHERE branch_id = ?", b.id);
+      this.sql.run("DELETE FROM dentry_revs WHERE branch_id = ?", b.id);
+      this.sql.run("DELETE FROM inode_revs WHERE branch_id = ?", b.id);
+      this.sql.run("DELETE FROM branches WHERE id = ?", b.id);
+      this.audit(actor, name, "delete_branch", "/");
+    });
+  }
+
+  /** O(1) immutable named snapshot of a branch's current root state. */
+  snapshot(name: string, opts?: { branch?: string; message?: string; actor?: ActorContext }): SnapshotInfo {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    assertAccess(actor, "write", { branch: branchName, syscall: "snapshot" });
+    if (!/^[a-zA-Z0-9._:/-]{1,80}$/.test(name)) {
+      throw new PosixError("EINVAL", `invalid snapshot name '${name}'`, { syscall: "snapshot" });
+    }
+
+    const info = this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const exists = this.sql.first<{ name: string }>("SELECT name FROM snapshots WHERE name = ?", name);
+      if (exists) throw new PosixError("EEXIST", `snapshot '${name}' already exists`, { syscall: "snapshot" });
+      const ts = this.now();
+      this.sql.run(
+        "INSERT INTO snapshots (name, branch_id, seq, message, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
+        name,
+        branch.id,
+        branch.head_seq,
+        opts?.message ?? "",
+        ts,
+        actor.agent,
+      );
+      this.audit(actor, branchName, "snapshot", "/", `${name}@${branch.head_seq}`);
+      return {
+        name,
+        branch: branchName,
+        seq: branch.head_seq,
+        message: opts?.message ?? "",
+        createdAtMs: ts,
+        createdBy: actor.agent,
+      };
+    });
+
+    this.emitWatch(info.seq, branchName, "SNAPSHOT", "/", actor, name);
+    return info;
+  }
+
+  listSnapshots(): SnapshotInfo[] {
+    const rows = this.sql.all<{
+      name: string;
+      branch_name: string;
+      seq: number;
+      message: string;
+      created_at: number;
+      created_by: string;
+    }>(
+      `SELECT s.name, b.name AS branch_name, s.seq, s.message, s.created_at, s.created_by
+       FROM snapshots s JOIN branches b ON b.id = s.branch_id
+       ORDER BY s.created_at DESC`,
+    );
+    return rows.map((r) => ({
+      name: r.name,
+      branch: r.branch_name,
+      seq: r.seq,
+      message: r.message,
+      createdAtMs: r.created_at,
+      createdBy: r.created_by,
+    }));
+  }
+
+  /** Instant rollback of a branch to a named snapshot (or fork from snapshot). */
+  restore(snapshotName: string, opts?: { actor?: ActorContext }): SnapshotInfo {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const snap = this.sql.first<{
+      name: string;
+      branch_id: number;
+      seq: number;
+      message: string;
+      created_at: number;
+      created_by: string;
+    }>("SELECT * FROM snapshots WHERE name = ?", snapshotName);
+    if (!snap) throw new PosixError("ENOENT", `snapshot '${snapshotName}' not found`, { syscall: "restore" });
+
+    const branch = this.getBranchById(snap.branch_id);
+    assertAccess(actor, "write", { branch: branch.name, syscall: "restore" });
+
+    this.sql.transaction(() => {
+      // Ensure no child branches depend on sequences beyond snap.seq on this branch
+      const child = this.sql.first<{ name: string }>(
+        "SELECT name FROM branches WHERE parent_id = ? AND base_seq > ? LIMIT 1",
+        branch.id,
+        snap.seq,
+      );
+      if (child) {
+        throw new PosixError(
+          "EAGAIN",
+          `cannot rewind '${branch.name}' before fork '${child.name}'`,
+          { syscall: "restore" },
+        );
+      }
+      this.sql.run("DELETE FROM dentry_revs WHERE branch_id = ? AND seq > ?", branch.id, snap.seq);
+      this.sql.run("DELETE FROM inode_revs WHERE branch_id = ? AND seq > ?", branch.id, snap.seq);
+      this.sql.run("DELETE FROM snapshots WHERE branch_id = ? AND seq > ?", branch.id, snap.seq);
+      this.bumpHeadSeq(branch.id, snap.seq);
+      this.audit(actor, branch.name, "restore", "/", `${snapshotName}@${snap.seq}`);
+    });
+
+    this.emitWatch(snap.seq, branch.name, "RESTORE", "/", actor, snapshotName);
+    return {
+      name: snap.name,
+      branch: branch.name,
+      seq: snap.seq,
+      message: snap.message,
+      createdAtMs: snap.created_at,
+      createdBy: snap.created_by,
+    };
+  }
+
+  private snapshotTreeMap(chain: BranchSlice[]): Map<string, InodeRow> {
+    const visited: { path: string; inode: InodeRow }[] = [];
+    this.walkAt(chain, "/", ROOT_INO, visited, 64);
+    const map = new Map<string, InodeRow>();
+    for (const v of visited) map.set(v.path, v.inode);
+    return map;
+  }
+
+  private resolveRefChain(ref: string): BranchSlice[] {
+    if (ref.startsWith("snap:")) {
+      const snapName = ref.slice(5);
+      const snap = this.sql.first<{ branch_id: number; seq: number }>(
+        "SELECT branch_id, seq FROM snapshots WHERE name = ?",
+        snapName,
+      );
+      if (!snap) throw new PosixError("ENOENT", `snapshot '${snapName}' not found`);
+      return this.branchChain(this.getBranchById(snap.branch_id), snap.seq);
+    }
+    const snap = this.sql.first<{ branch_id: number; seq: number }>(
+      "SELECT branch_id, seq FROM snapshots WHERE name = ?",
+      ref,
+    );
+    const branch = this.sql.first<BranchRow>("SELECT * FROM branches WHERE name = ?", ref);
+    if (branch) return this.branchChain(branch);
+    if (snap) return this.branchChain(this.getBranchById(snap.branch_id), snap.seq);
+    throw new PosixError("ENOENT", `ref '${ref}' not found`);
+  }
+
+  diff(fromRef: string, toRef: string): DiffEntry[] {
+    const baseMap = this.snapshotTreeMap(this.resolveRefChain(fromRef));
+    const tgtMap = this.snapshotTreeMap(this.resolveRefChain(toRef));
+    const allPaths = new Set([...baseMap.keys(), ...tgtMap.keys()]);
+    const entries: DiffEntry[] = [];
+
+    for (const path of [...allPaths].sort()) {
+      const b = baseMap.get(path);
+      const t = tgtMap.get(path);
+      if (!b && t) {
+        if (!isDir(t.mode)) {
+          entries.push({ path, kind: "added", baseHash: null, targetHash: t.content_hash, baseSize: null, targetSize: t.size });
+        }
+      } else if (b && !t) {
+        if (!isDir(b.mode)) {
+          entries.push({ path, kind: "deleted", baseHash: b.content_hash, targetHash: null, baseSize: b.size, targetSize: null });
+        }
+      } else if (b && t) {
+        const bType = fileTypeOf(b.mode);
+        const tType = fileTypeOf(t.mode);
+        if (bType !== tType) {
+          entries.push({ path, kind: "type_changed", baseHash: b.content_hash, targetHash: t.content_hash, baseSize: b.size, targetSize: t.size });
+        } else if (bType === "file" && b.content_hash !== t.content_hash) {
+          entries.push({ path, kind: "modified", baseHash: b.content_hash, targetHash: t.content_hash, baseSize: b.size, targetSize: t.size });
+        } else if (bType === "symlink" && b.symlink_tgt !== t.symlink_tgt) {
+          entries.push({ path, kind: "modified", baseHash: b.symlink_tgt, targetHash: t.symlink_tgt, baseSize: b.size, targetSize: t.size });
+        }
+      }
+    }
+    return entries;
+  }
+
+  /**
+   * Three-way path-level merge from `sourceBranch` into `targetBranch`.
+   * Reports structured conflicts instead of guessing unless `strategy` is specified.
+   */
+  async merge(
+    sourceBranch: string,
+    targetBranch: string,
+    opts?: { strategy?: "abort" | "ours" | "theirs"; actor?: ActorContext },
+  ): Promise<MergeResult> {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    assertAccess(actor, "read", { branch: sourceBranch, syscall: "merge" });
+    assertAccess(actor, "write", { branch: targetBranch, syscall: "merge" });
+
+    const src = this.getBranch(sourceBranch);
+    const tgt = this.getBranch(targetBranch);
+    const strategy = opts?.strategy ?? "abort";
+
+    // Find lowest common ancestor (LCA)
+    const srcChain = this.branchChain(src);
+    const tgtChain = this.branchChain(tgt);
+    const tgtSet = new Map(tgtChain.map((s) => [s.branchId, s.maxSeq]));
+    let lcaSlice: BranchSlice | null = null;
+    for (const s of srcChain) {
+      const tgtSeq = tgtSet.get(s.branchId);
+      if (tgtSeq !== undefined) {
+        lcaSlice = { branchId: s.branchId, maxSeq: Math.min(s.maxSeq, tgtSeq) };
+        break;
+      }
+    }
+    const baseMap = lcaSlice
+      ? this.snapshotTreeMap(this.branchChain(this.getBranchById(lcaSlice.branchId), lcaSlice.maxSeq))
+      : new Map<string, InodeRow>();
+    const srcMap = this.snapshotTreeMap(srcChain);
+    const tgtMap = this.snapshotTreeMap(tgtChain);
+
+    const allPaths = new Set([...baseMap.keys(), ...srcMap.keys(), ...tgtMap.keys()]);
+    const conflicts: MergeConflict[] = [];
+    const actions: { path: string; op: "apply" | "delete"; inode?: InodeRow }[] = [];
+
+    const sigOf = (r?: InodeRow) =>
+      !r ? null : isDir(r.mode) ? "dir" : isSymlink(r.mode) ? `lnk:${r.symlink_tgt}` : `file:${r.content_hash}`;
+
+    for (const path of [...allPaths].sort()) {
+      const b = baseMap.get(path);
+      const s = srcMap.get(path);
+      const t = tgtMap.get(path);
+      const bSig = sigOf(b);
+      const sSig = sigOf(s);
+      const tSig = sigOf(t);
+
+      if (sSig === bSig) continue; // unchanged in source
+      if (sSig === tSig) continue; // both converged to identical content
+
+      if (tSig === bSig) {
+        // Changed ONLY in source -> safe fast-apply
+        if (s) actions.push({ path, op: "apply", inode: s });
+        else actions.push({ path, op: "delete" });
+      } else {
+        // Both modified differently -> 3-way conflict!
+        if (strategy === "ours") continue;
+        if (strategy === "theirs") {
+          if (s) actions.push({ path, op: "apply", inode: s });
+          else actions.push({ path, op: "delete" });
+        } else {
+          conflicts.push({
+            path,
+            baseHash: b?.content_hash ?? null,
+            sourceHash: s?.content_hash ?? null,
+            targetHash: t?.content_hash ?? null,
+          });
+        }
+      }
+    }
+
+    if (conflicts.length > 0) {
+      return { ok: false, source: sourceBranch, target: targetBranch, applied: 0, conflicts };
+    }
+
+    // Apply all non-conflicting actions onto targetBranch
+    let applied = 0;
+    for (const act of actions) {
+      if (act.op === "delete") {
+        this.rm(act.path, { branch: targetBranch, recursive: true, force: true, actor });
+        applied++;
+      } else if (act.inode) {
+        if (isDir(act.inode.mode)) {
+          this.mkdir(act.path, { branch: targetBranch, recursive: true, mode: act.inode.mode, actor });
+          applied++;
+        } else if (isSymlink(act.inode.mode)) {
+          this.rm(act.path, { branch: targetBranch, force: true, actor });
+          this.symlink(act.inode.symlink_tgt ?? "", act.path, { branch: targetBranch, actor });
+          applied++;
+        } else {
+          // O(1) CoW metadata apply sharing immutable inline/CAS data!
+          const bytes = await this.materializeInode(act.inode);
+          await this.writeFile(act.path, bytes, { branch: targetBranch, createParents: true, mode: act.inode.mode, actor });
+          applied++;
+        }
+      }
+    }
+
+    const headSeq = this.getBranch(targetBranch).head_seq;
+    this.audit(actor, targetBranch, "merge", "/", `from ${sourceBranch} (${applied} changes)`);
+    this.emitWatch(headSeq, targetBranch, "MERGE", "/", actor, sourceBranch);
+    return { ok: true, source: sourceBranch, target: targetBranch, applied, conflicts: [] };
+  }
+
+  /* ==================== Advisory Locks (flock), Audit, Stats & Deferred GC ==================== */
+
+  flock(
+    rawPath: string,
+    mode: "shared" | "exclusive",
+    opts?: { branch?: string; ttlMs?: number; actor?: ActorContext },
+  ): LockInfo {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "flock" });
+    const ttl = Math.max(500, Math.min(opts?.ttlMs ?? this.config.defaultLockTtlMs, this.config.maxLockTtlMs));
+
+    return this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const ts = this.now();
+      this.sql.run("DELETE FROM locks WHERE expires_at <= ?", ts);
+      const active = this.sql.all<{ holder: string; mode: string }>(
+        "SELECT holder, mode FROM locks WHERE branch_id = ? AND path = ? AND holder != ?",
+        branch.id,
+        norm,
+        actor.agent,
+      );
+      if (mode === "exclusive" && active.length > 0) {
+        throw new PosixError("EAGAIN", `exclusive lock blocked by '${active[0]!.holder}'`, { path: norm, syscall: "flock" });
+      }
+      if (mode === "shared" && active.some((l) => l.mode === "exclusive")) {
+        throw new PosixError("EAGAIN", "shared lock blocked by exclusive lock", { path: norm, syscall: "flock" });
+      }
+      const expiresAt = ts + ttl;
+      this.sql.run(
+        "INSERT OR REPLACE INTO locks (branch_id, path, holder, mode, expires_at) VALUES (?, ?, ?, ?, ?)",
+        branch.id,
+        norm,
+        actor.agent,
+        mode,
+        expiresAt,
+      );
+      return { path: norm, branch: branchName, mode, holder: actor.agent, expiresAtMs: expiresAt };
+    });
+  }
+
+  funlock(rawPath: string, opts?: { branch?: string; actor?: ActorContext }): void {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    const branch = this.getBranch(branchName);
+    this.sql.run("DELETE FROM locks WHERE branch_id = ? AND path = ? AND holder = ?", branch.id, norm, actor.agent);
+  }
+
+  auditLog(opts?: { limit?: number; agent?: string; branch?: string }): AuditEvent[] {
+    const limit = Math.max(1, Math.min(opts?.limit ?? 100, 1000));
+    const conds: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts?.agent) {
+      conds.push("agent = ?");
+      params.push(opts.agent);
+    }
+    if (opts?.branch) {
+      conds.push("branch = ?");
+      params.push(opts.branch);
+    }
+    const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+    params.push(limit);
+    const rows = this.sql.all<{
+      id: number;
+      ts_ms: number;
+      agent: string;
+      branch: string;
+      op: string;
+      path: string;
+      detail: string | null;
+    }>(`SELECT * FROM audit_log ${where} ORDER BY id DESC LIMIT ?`, ...params);
+    return rows.map((r) => ({
+      id: r.id,
+      tsMs: r.ts_ms,
+      agent: r.agent,
+      branch: r.branch,
+      op: r.op,
+      path: r.path,
+      detail: r.detail,
+    }));
+  }
+
+  /** Storage & deduplication telemetry (Linux `statfs` + CAS efficiency). */
+  statfs(branchName = this.config.defaultBranch): StatFs {
+    const branch = this.getBranch(branchName);
+    const chain = this.branchChain(branch);
+    const tree = this.snapshotTreeMap(chain);
+
+    let files = 0;
+    let directories = 1; // include root
+    let symlinks = 0;
+    let logicalBytes = 0;
+    let inlineBytes = 0;
+
+    for (const inode of tree.values()) {
+      if (isDir(inode.mode)) directories++;
+      else if (isSymlink(inode.mode)) symlinks++;
+      else {
+        files++;
+        logicalBytes += inode.size;
+        if (inode.storage === "inline") inlineBytes += inode.size;
+      }
+    }
+
+    const allBranches = this.sql.all<BranchRow>("SELECT * FROM branches");
+    let totalLogicalAllBranches = 0;
+    for (const b of allBranches) {
+      const m = this.snapshotTreeMap(this.branchChain(b));
+      for (const inode of m.values()) {
+        if (isFile(inode.mode)) totalLogicalAllBranches += inode.size;
+      }
+    }
+
+    const blobAgg = this.sql.first<{ cnt: number; total: number | null }>(
+      "SELECT COUNT(*) AS cnt, SUM(size) AS total FROM blobs",
+    );
+    const snapAgg = this.sql.first<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM snapshots");
+    const uniqueBlobs = blobAgg?.cnt ?? 0;
+    const physicalCasBytes = blobAgg?.total ?? 0;
+
+    // Count distinct inline payloads currently live across all branches (approximate physical inline storage)
+    const inlineRows = this.sql.all<{ content_hash: string | null; size: number }>(
+      "SELECT DISTINCT content_hash, size FROM inode_revs WHERE storage = 'inline' AND deleted = 0",
+    );
+    const physicalInline = inlineRows.reduce((acc, r) => acc + r.size, 0);
+    const totalPhysical = physicalCasBytes + physicalInline;
+    const dedupSavingsBytes = Math.max(0, totalLogicalAllBranches - totalPhysical);
+    const dedupSavingsPct =
+      totalLogicalAllBranches > 0 ? Number(((dedupSavingsBytes / totalLogicalAllBranches) * 100).toFixed(2)) : 0;
+
+    return {
+      workspace: this.workspaceId,
+      branch: branchName,
+      branches: allBranches.length,
+      snapshots: snapAgg?.cnt ?? 0,
+      files,
+      directories,
+      symlinks,
+      logicalBytes,
+      inlineBytes,
+      physicalCasBytes,
+      uniqueBlobs,
+      totalLogicalAllBranches,
+      dedupSavingsBytes,
+      dedupSavingsPct,
+      headSeq: branch.head_seq,
+    };
+  }
+
+  /**
+   * Deferred mark-and-sweep garbage collector.
+   * Marks all R2 CAS blobs reachable from every live branch head and every named snapshot,
+   * and only sweeps unreferenced blobs older than `gracePeriodMs` (protecting in-flight uploads).
+   */
+  async gc(opts?: { gracePeriodMs?: number; actor?: ActorContext }): Promise<GcReport> {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    assertAccess(actor, "admin", { syscall: "gc" });
+    const graceMs = opts?.gracePeriodMs ?? this.config.defaultGcGraceMs;
+    const cutoff = this.now() - graceMs;
+
+    const liveContentHashes = new Set<string>();
+    const markChain = (chain: BranchSlice[]) => {
+      const m = this.snapshotTreeMap(chain);
+      for (const inode of m.values()) {
+        if (inode.storage === "cas" && inode.content_hash) {
+          liveContentHashes.add(inode.content_hash);
+        }
+      }
+    };
+
+    for (const b of this.sql.all<BranchRow>("SELECT * FROM branches")) {
+      markChain(this.branchChain(b));
+    }
+    for (const s of this.sql.all<{ branch_id: number; seq: number }>("SELECT branch_id, seq FROM snapshots")) {
+      markChain(this.branchChain(this.getBranchById(s.branch_id), s.seq));
+    }
+
+    const liveChunks = new Set<string>();
+    for (const ch of liveContentHashes) {
+      const rows = this.sql.all<{ chunk_hash: string }>(
+        "SELECT chunk_hash FROM file_manifests WHERE content_hash = ?",
+        ch,
+      );
+      for (const r of rows) liveChunks.add(r.chunk_hash);
+    }
+
+    const allBlobs = this.sql.all<{ hash: string; size: number; r2_key: string; created_at: number }>(
+      "SELECT * FROM blobs",
+    );
+
+    let deletedBlobs = 0;
+    let reclaimedBytes = 0;
+    let skippedGraceBlobs = 0;
+
+    for (const b of allBlobs) {
+      if (liveChunks.has(b.hash)) continue;
+      if (b.created_at > cutoff) {
+        skippedGraceBlobs++;
+        continue;
+      }
+      await this.blobs.delete(b.r2_key);
+      this.cache.delete(b.hash);
+      this.sql.run("DELETE FROM blobs WHERE hash = ?", b.hash);
+      deletedBlobs++;
+      reclaimedBytes += b.size;
+    }
+
+    // Also sweep orphan manifests whose content_hash is no longer referenced
+    const allManifestHashes = this.sql.all<{ content_hash: string }>(
+      "SELECT DISTINCT content_hash FROM file_manifests",
+    );
+    for (const m of allManifestHashes) {
+      if (!liveContentHashes.has(m.content_hash)) {
+        this.sql.run("DELETE FROM file_manifests WHERE content_hash = ?", m.content_hash);
+      }
+    }
+
+    this.audit(actor, this.config.defaultBranch, "gc", "/", `deleted=${deletedBlobs} reclaimed=${reclaimedBytes}B`);
+    return {
+      scannedBlobs: allBlobs.length,
+      liveBlobs: liveChunks.size,
+      deletedBlobs,
+      reclaimedBytes,
+      skippedGraceBlobs,
+    };
+  }
+
+  /** Expose hot LRU stats for diagnostics and benchmarks. */
+  cacheStats(): { hits: number; misses: number } {
+    return { hits: this.cache.hits, misses: this.cache.misses };
+  }
+
+  /* ==================== Complete Linux Power Tools: cat, head, tail, wc, touch, line edits, copyLines, occurrences, replaceInFiles, diffFiles, du, batch I/O, 4-layer parallel search ==================== */
+
+  /** Linux `touch`: update mtime/atime on existing file, or create an empty file if missing. */
+  async touch(rawPath: string, opts?: WriteOptions): Promise<Stat> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    try {
+      const ts = this.now();
+      return this.utimes(norm, ts, ts, { branch, actor: opts?.actor });
+    } catch (e) {
+      if (e instanceof PosixError && e.code === "ENOENT") {
+        return this.writeFile(norm, new Uint8Array(0), { ...opts, branch, createParents: opts?.createParents ?? true });
+      }
+      throw e;
+    }
+  }
+
+  /** Linux `cat` / `nl` / `sed -n X,Yp`: read full text or an exact 1-indexed line range with optional line numbers. */
+  async cat(
+    rawPath: string,
+    opts?: ReadOptions & { startLine?: number; endLine?: number; numberLines?: boolean },
+  ): Promise<CatResult> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const text = await this.readText(norm, { branch, actor: opts?.actor });
+    const allLines = text === "" ? [] : text.split("\n");
+    const totalLines = allLines.length;
+    const start = Math.max(1, opts?.startLine ?? 1);
+    const end = Math.min(totalLines, opts?.endLine ?? totalLines);
+    const slice = totalLines === 0 || start > totalLines ? [] : allLines.slice(start - 1, end);
+    const content = opts?.numberLines
+      ? slice.map((line, i) => `${String(start + i).padStart(5)} | ${line}`).join("\n")
+      : slice.join("\n");
+    return {
+      path: norm,
+      branch,
+      startLine: start,
+      endLine: Math.max(start - 1, end),
+      totalLines,
+      hasMore: end < totalLines,
+      content,
+    };
+  }
+
+  /** Linux `head -n`: read the first N lines of a file. */
+  async head(rawPath: string, lines = 20, opts?: ReadOptions & { numberLines?: boolean }): Promise<CatResult> {
+    return this.cat(rawPath, { ...opts, startLine: 1, endLine: Math.max(1, lines) });
+  }
+
+  /** Linux `tail -n`: read the last N lines of a file. */
+  async tail(rawPath: string, lines = 20, opts?: ReadOptions & { numberLines?: boolean }): Promise<CatResult> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const text = await this.readText(norm, { branch, actor: opts?.actor });
+    const allLines = text === "" ? [] : text.split("\n");
+    const totalLines = allLines.length;
+    const count = Math.max(1, lines);
+    const start = Math.max(1, totalLines - count + 1);
+    const slice = allLines.slice(start - 1);
+    const content = opts?.numberLines
+      ? slice.map((line, i) => `${String(start + i).padStart(5)} | ${line}`).join("\n")
+      : slice.join("\n");
+    return { path: norm, branch, startLine: start, endLine: totalLines, totalLines, hasMore: false, content };
+  }
+
+  /** Linux `wc`: line, word, byte, and character counts. */
+  async wc(rawPath: string, opts?: ReadOptions): Promise<WcResult> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const bytes = await this.readFile(norm, { branch, actor: opts?.actor });
+    const text = UTF8_DEC.decode(bytes);
+    const lines = text === "" ? 0 : text.split("\n").length;
+    const words = text.trim() === "" ? 0 : text.trim().split(/\s+/).length;
+    return { path: norm, lines, words, bytes: bytes.byteLength, chars: text.length };
+  }
+
+  /** Replace exact 1-indexed line range `[startLine, endLine]` with `replacement` atomically. */
+  async editLines(
+    rawPath: string,
+    opts: WriteOptions & { startLine: number; endLine: number; replacement: string },
+  ): Promise<{ stat: Stat; oldLineCount: number; newLineCount: number }> {
+    const branch = opts.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const st = this.stat(norm, { branch, actor: opts.actor });
+    const text = await this.readText(norm, { branch, actor: opts.actor });
+    const lines = text === "" ? [] : text.split("\n");
+    const s = Math.max(1, Math.floor(opts.startLine));
+    const e = Math.min(lines.length, Math.floor(opts.endLine));
+    if (s > lines.length + 1 || e < s - 1) {
+      throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine} (file has ${lines.length} lines)`, {
+        path: norm,
+        syscall: "editLines",
+      });
+    }
+    const repLines = opts.replacement === "" ? [] : opts.replacement.split("\n");
+    const removed = Math.max(0, e - s + 1);
+    lines.splice(s - 1, removed, ...repLines);
+    const nextStat = await this.writeFile(norm, lines.join("\n"), {
+      ...opts,
+      branch,
+      expectedVersion: opts.expectedVersion ?? st.version,
+    });
+    return { stat: nextStat, oldLineCount: removed, newLineCount: repLines.length };
+  }
+
+  /** Insert lines after `afterLine` (use `afterLine: 0` to prepend at the top of the file). */
+  async insertLines(
+    rawPath: string,
+    opts: WriteOptions & { afterLine: number; content: string },
+  ): Promise<{ stat: Stat; insertedLines: number }> {
+    const branch = opts.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const st = this.stat(norm, { branch, actor: opts.actor });
+    const text = await this.readText(norm, { branch, actor: opts.actor });
+    const lines = text === "" ? [] : text.split("\n");
+    const at = Math.max(0, Math.min(lines.length, Math.floor(opts.afterLine)));
+    const add = opts.content.split("\n");
+    lines.splice(at, 0, ...add);
+    const nextStat = await this.writeFile(norm, lines.join("\n"), {
+      ...opts,
+      branch,
+      expectedVersion: opts.expectedVersion ?? st.version,
+    });
+    return { stat: nextStat, insertedLines: add.length };
+  }
+
+  /** Delete exact 1-indexed lines `[startLine, endLine]` atomically. */
+  async deleteLines(
+    rawPath: string,
+    opts: WriteOptions & { startLine: number; endLine: number },
+  ): Promise<{ stat: Stat; deletedLines: number }> {
+    const res = await this.editLines(rawPath, { ...opts, replacement: "" });
+    return { stat: res.stat, deletedLines: res.oldLineCount };
+  }
+
+  /**
+   * Copy lines `[startLine, endLine]` from `srcPath` into `dstPath`
+   * (supports `mode: "overwrite" | "append" | "insert"` with `insertAfterLine`, even across branches!).
+   */
+  async copyLines(
+    srcPath: string,
+    dstPath: string,
+    opts: WriteOptions & {
+      startLine: number;
+      endLine: number;
+      sourceBranch?: string;
+      targetBranch?: string;
+      insertMode?: "overwrite" | "append" | "insert";
+      insertAfterLine?: number;
+    },
+  ): Promise<{ stat: Stat; copiedLines: number; content: string }> {
+    const srcBranch = opts.sourceBranch ?? opts.branch ?? this.config.defaultBranch;
+    const dstBranch = opts.targetBranch ?? opts.branch ?? this.config.defaultBranch;
+    const slice = await this.cat(srcPath, {
+      branch: srcBranch,
+      startLine: opts.startLine,
+      endLine: opts.endLine,
+      actor: opts.actor,
+    });
+    const copiedLines = slice.content === "" ? 0 : slice.content.split("\n").length;
+    const mode = opts.insertMode ?? "overwrite";
+
+    if (mode === "overwrite") {
+      const stat = await this.writeFile(dstPath, slice.content, {
+        ...opts,
+        branch: dstBranch,
+        createParents: opts.createParents ?? true,
+      });
+      return { stat, copiedLines, content: slice.content };
+    }
+    if (mode === "append") {
+      let prefix = "";
+      try {
+        const cur = await this.readText(dstPath, { branch: dstBranch, actor: opts.actor });
+        prefix = cur.length > 0 && !cur.endsWith("\n") ? "\n" : "";
+      } catch {
+        /* destination does not exist yet */
+      }
+      const stat = await this.appendFile(dstPath, prefix + slice.content, {
+        ...opts,
+        branch: dstBranch,
+        createParents: opts.createParents ?? true,
+      });
+      return { stat, copiedLines, content: slice.content };
+    }
+    // insert mode
+    const inserted = await this.insertLines(dstPath, {
+      ...opts,
+      branch: dstBranch,
+      afterLine: opts.insertAfterLine ?? 0,
+      content: slice.content,
+    });
+    return { stat: inserted.stat, copiedLines, content: slice.content };
+  }
+
+  /**
+   * Rich occurrence search (`grep -n -C`): finds EVERY occurrence (including multiple matches on the same line)
+   * across a single file or entire directory tree in parallel, with configurable context lines.
+   */
+  async searchOccurrences(
+    pattern: string,
+    opts?: ReadOptions & {
+      path?: string;
+      rootPath?: string;
+      glob?: string;
+      regex?: boolean;
+      ignoreCase?: boolean;
+      contextLines?: number;
+      maxMatches?: number;
+      concurrency?: number;
+    },
+  ): Promise<OccurrenceSearchResult> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const root = normalizePath(opts?.path ?? opts?.rootPath ?? "/");
+    assertAccess(actor, "read", { path: root, branch, syscall: "searchOccurrences" });
+
+    const useRegex = opts?.regex ?? true;
+    const escaped = useRegex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    let re: RegExp;
+    try {
+      re = new RegExp(escaped, opts?.ignoreCase ? "gi" : "g");
+    } catch {
+      throw new PosixError("EINVAL", `invalid regex '${pattern}'`, { syscall: "searchOccurrences" });
+    }
+
+    const ctxLines = Math.max(0, Math.min(opts?.contextLines ?? 2, 10));
+    const maxMatches = Math.max(1, Math.min(opts?.maxMatches ?? 500, 5000));
+    const st = this.stat(root, { branch, actor });
+    const targets =
+      st.type === "file"
+        ? [{ path: root }]
+        : this.find(root, { branch, type: "file", pattern: opts?.glob, actor });
+
+    const matches: OccurrenceMatch[] = [];
+    const matchedFiles = new Set<string>();
+    let truncated = false;
+
+    await parallelMap(targets, opts?.concurrency ?? this.config.maxSearchConcurrency, async (f) => {
+      if (truncated) return;
+      const bytes = await this.readFile(f.path, { branch, actor });
+      if (bytes.subarray(0, Math.min(bytes.byteLength, 4096)).includes(0)) return;
+      const lines = UTF8_DEC.decode(bytes).split("\n");
+      for (let ln = 0; ln < lines.length; ln++) {
+        if (matches.length >= maxMatches) {
+          truncated = true;
+          return;
+        }
+        const line = lines[ln]!;
+        const localRe = new RegExp(re.source, re.flags);
+        let m: RegExpExecArray | null;
+        while ((m = localRe.exec(line)) !== null) {
+          if (matches.length >= maxMatches) {
+            truncated = true;
+            return;
+          }
+          matchedFiles.add(f.path);
+          matches.push({
+            path: f.path,
+            line: ln + 1,
+            column: m.index + 1,
+            match: m[0],
+            text: line,
+            before: lines.slice(Math.max(0, ln - ctxLines), ln),
+            after: lines.slice(ln + 1, Math.min(lines.length, ln + 1 + ctxLines)),
+          });
+          if (m[0].length === 0) localRe.lastIndex++;
+        }
+      }
+    });
+
+    matches.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.column - b.column);
+    return {
+      pattern,
+      totalMatches: matches.length,
+      filesMatched: matchedFiles.size,
+      truncated,
+      matches,
+    };
+  }
+
+  /** Multi-file search-and-replace across a workspace tree with optional `dryRun` preview. */
+  async replaceInFiles(
+    pattern: string,
+    replacement: string,
+    opts?: WriteOptions & {
+      rootPath?: string;
+      glob?: string;
+      regex?: boolean;
+      ignoreCase?: boolean;
+      dryRun?: boolean;
+    },
+  ): Promise<{ filesChanged: number; totalReplacements: number; files: { path: string; replacements: number }[] }> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const root = normalizePath(opts?.rootPath ?? "/");
+    const useRegex = opts?.regex ?? false;
+    const src = useRegex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(src, opts?.ignoreCase ? "gi" : "g");
+
+    const targets = this.find(root, { branch, type: "file", pattern: opts?.glob, actor });
+    const changed: { path: string; replacements: number }[] = [];
+    let totalReplacements = 0;
+
+    for (const f of targets) {
+      const bytes = await this.readFile(f.path, { branch, actor });
+      if (bytes.subarray(0, Math.min(bytes.byteLength, 4096)).includes(0)) continue;
+      const text = UTF8_DEC.decode(bytes);
+      let count = 0;
+      const updated = text.replace(re, (...args) => {
+        count++;
+        return typeof replacement === "string" ? replacement : String(args[0]);
+      });
+      if (count > 0) {
+        totalReplacements += count;
+        changed.push({ path: f.path, replacements: count });
+        if (!opts?.dryRun) {
+          await this.writeFile(f.path, updated, { branch, actor });
+        }
+      }
+    }
+    return { filesChanged: changed.length, totalReplacements, files: changed };
+  }
+
+  /** Line-by-line unified diff between two files (or the same file across two branches). */
+  async diffFiles(
+    pathA: string,
+    pathB: string,
+    opts?: ReadOptions & { branchA?: string; branchB?: string },
+  ): Promise<FileDiffResult> {
+    const branchA = opts?.branchA ?? opts?.branch ?? this.config.defaultBranch;
+    const branchB = opts?.branchB ?? opts?.branch ?? this.config.defaultBranch;
+    const textA = await this.readText(pathA, { branch: branchA, actor: opts?.actor });
+    const textB = await this.readText(pathB, { branch: branchB, actor: opts?.actor });
+    const a = textA === "" ? [] : textA.split("\n");
+    const b = textB === "" ? [] : textB.split("\n");
+
+    // LCS DP diff (bounded cleanly for large files)
+    const m = a.length;
+    const n = b.length;
+    const lines: FileDiffLine[] = [];
+    let added = 0;
+    let removed = 0;
+
+    if (m * n <= 400_000) {
+      const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+      for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+          dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (a[i] === b[j]) {
+          lines.push({ type: "context", oldLine: i + 1, newLine: j + 1, text: a[i]! });
+          i++;
+          j++;
+        } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+          lines.push({ type: "remove", oldLine: i + 1, text: a[i]! });
+          removed++;
+          i++;
+        } else {
+          lines.push({ type: "add", newLine: j + 1, text: b[j]! });
+          added++;
+          j++;
+        }
+      }
+      while (i < m) {
+        lines.push({ type: "remove", oldLine: i + 1, text: a[i]! });
+        removed++;
+        i++;
+      }
+      while (j < n) {
+        lines.push({ type: "add", newLine: j + 1, text: b[j]! });
+        added++;
+        j++;
+      }
+    } else {
+      // Fast linear fallback for huge files
+      const max = Math.max(m, n);
+      for (let k = 0; k < max; k++) {
+        if (k < m && k < n && a[k] === b[k]) {
+          lines.push({ type: "context", oldLine: k + 1, newLine: k + 1, text: a[k]! });
+        } else {
+          if (k < m) {
+            lines.push({ type: "remove", oldLine: k + 1, text: a[k]! });
+            removed++;
+          }
+          if (k < n) {
+            lines.push({ type: "add", newLine: k + 1, text: b[k]! });
+            added++;
+          }
+        }
+      }
+    }
+
+    const unified = [
+      `--- ${branchA}:${normalizePath(pathA)}`,
+      `+++ ${branchB}:${normalizePath(pathB)}`,
+      ...lines.map((l) => `${l.type === "add" ? "+" : l.type === "remove" ? "-" : " "}${l.text}`),
+    ].join("\n");
+
+    return { pathA: normalizePath(pathA), pathB: normalizePath(pathB), added, removed, unified, lines };
+  }
+
+  /** Linux `du`: disk usage summary per subdirectory. */
+  du(rootPath = "/", opts?: ReadOptions & { maxDepth?: number }): DuEntry[] {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rootPath);
+    const files = this.find(norm, { branch, type: "file", actor: opts?.actor });
+    const maxDepth = opts?.maxDepth ?? 2;
+    const baseDepth = norm === "/" ? 0 : splitPath(norm).length;
+    const buckets = new Map<string, { bytes: number; files: number }>();
+
+    const bump = (p: string, size: number) => {
+      const cur = buckets.get(p) ?? { bytes: 0, files: 0 };
+      cur.bytes += size;
+      cur.files += 1;
+      buckets.set(p, cur);
+    };
+
+    for (const f of files) {
+      bump(norm, f.size);
+      const parts = splitPath(f.path);
+      for (let d = baseDepth + 1; d <= Math.min(parts.length - 1, baseDepth + maxDepth); d++) {
+        bump("/" + parts.slice(0, d).join("/"), f.size);
+      }
+    }
+    return [...buckets.entries()]
+      .map(([path, v]) => ({ path, bytes: v.bytes, files: v.files }))
+      .sort((a, b) => b.bytes - a.bytes);
+  }
+
+  /** Parallel batch file reads (`Promise.all` with bounded concurrency). */
+  async batchRead(
+    paths: string[],
+    opts?: ReadOptions & { concurrency?: number },
+  ): Promise<{ path: string; ok: boolean; content?: string; size?: number; error?: string }[]> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    return parallelMap(paths, opts?.concurrency ?? this.config.maxSearchConcurrency, async (p) => {
+      try {
+        const text = await this.readText(p, { branch, actor: opts?.actor });
+        return { path: normalizePath(p), ok: true, content: text, size: UTF8_ENC.encode(text).byteLength };
+      } catch (e) {
+        return { path: p, ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+    });
+  }
+
+  /** Parallel batch file writes (pre-uploads CAS blobs concurrently, commits cleanly). */
+  async batchWrite(
+    items: { path: string; content: string | Uint8Array; mode?: number }[],
+    opts?: WriteOptions & { concurrency?: number },
+  ): Promise<{ path: string; ok: boolean; stat?: Stat; error?: string }[]> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    return parallelMap(items, opts?.concurrency ?? this.config.maxSearchConcurrency, async (item) => {
+      try {
+        const stat = await this.writeFile(item.path, item.content, {
+          branch,
+          mode: item.mode ?? opts?.mode,
+          createParents: opts?.createParents ?? true,
+          actor: opts?.actor,
+        });
+        return { path: normalizePath(item.path), ok: true, stat };
+      } catch (e) {
+        return { path: item.path, ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+    });
+  }
+
+  /** 4-Layer Parallel Linux FS Search (L0:cwd + L1:tree + L2:D1/FTS5 + L3:R2 deep scan). */
+  async search(query: string, opts?: LayeredSearchOptions): Promise<LayeredSearchResult> {
+    return executeLayeredSearch(this, query, {
+      ...opts,
+      searchIndex: this.searchIndex,
+      defaultBranch: this.config.defaultBranch,
+      defaultConcurrency: this.config.maxSearchConcurrency,
+    });
+  }
+}

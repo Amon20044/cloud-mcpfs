@@ -1,0 +1,26 @@
+{
+  "name": "mcpfs",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.21.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter './packages/**' run build",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "vitest run",
+    "check": "pnpm typecheck && pnpm test",
+    "bench:local": "node --experimental-strip-types benchmarks/src/bench-engine.ts",
+    "bench:cloud": "node --experimental-strip-types benchmarks/src/bench-cloud.ts",
+    "bench:report": "node --experimental-strip-types benchmarks/src/report.ts",
+    "deploy": "pnpm --filter @mcpfs/worker deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260405.0",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.167.0"
+  }
+}

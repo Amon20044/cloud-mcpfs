@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mcpfs-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MCPFS_WORKSPACES",
+        "class_name": "McpfsWorkspace"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["McpfsWorkspace"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MCPFS_R2",
+      "bucket_name": "mcpfs"
+    }
+  ],
+  "vars": {
+    "DEFAULT_TENANT": "default",
+    "INLINE_THRESHOLD_BYTES": "16384"
+  }
+}

@@ -1,0 +1,403 @@
+{
+  "suite": "cloud",
+  "generatedAt": "2026-12-13T19:00:47.442Z",
+  "workerUrl": "https://mcpfs-edge.arisyn-studios.workers.dev",
+  "bucket": "mcpfs",
+  "comparisons": [
+    {
+      "operation": "Write 4 KiB file",
+      "mcpfs": {
+        "name": "MCPFS write 4 KiB (DO SQLite inline)",
+        "samples": 15,
+        "minMs": 82.827,
+        "p50Ms": 94.949,
+        "p90Ms": 104.777,
+        "p95Ms": 107.794,
+        "p99Ms": 107.794,
+        "maxMs": 107.794,
+        "meanMs": 95.526,
+        "totalMs": 1432.928,
+        "opsPerSec": 10.5,
+        "bytesPerOp": 4096,
+        "mbPerSec": 0.04
+      },
+      "rawR2": {
+        "name": "Raw R2 PUT 4 KiB (S3 API)",
+        "samples": 15,
+        "minMs": 518.738,
+        "p50Ms": 566.245,
+        "p90Ms": 644.679,
+        "p95Ms": 932.468,
+        "p99Ms": 932.468,
+        "maxMs": 932.468,
+        "meanMs": 585.979,
+        "totalMs": 8789.701,
+        "opsPerSec": 1.7,
+        "bytesPerOp": 4096,
+        "mbPerSec": 0.01
+      },
+      "speedup": "5.96x",
+      "note": "DO SQLite inline (0 R2 hops)"
+    },
+    {
+      "operation": "Read 4 KiB file",
+      "mcpfs": {
+        "name": "MCPFS read 4 KiB (DO SQLite inline)",
+        "samples": 15,
+        "minMs": 81.337,
+        "p50Ms": 97.34,
+        "p90Ms": 103.974,
+        "p95Ms": 133.922,
+        "p99Ms": 133.922,
+        "maxMs": 133.922,
+        "meanMs": 97.925,
+        "totalMs": 1468.892,
+        "opsPerSec": 10.2,
+        "bytesPerOp": 4096,
+        "mbPerSec": 0.04
+      },
+      "rawR2": {
+        "name": "Raw R2 GET 4 KiB (S3 API)",
+        "samples": 15,
+        "minMs": 205.41,
+        "p50Ms": 228.403,
+        "p90Ms": 260.606,
+        "p95Ms": 281.477,
+        "p99Ms": 281.477,
+        "maxMs": 281.477,
+        "meanMs": 234.275,
+        "totalMs": 3514.133,
+        "opsPerSec": 4.3,
+        "bytesPerOp": 4096,
+        "mbPerSec": 0.02
+      },
+      "speedup": "2.35x",
+      "note": "Served straight from DO SQLite memory"
+    },
+    {
+      "operation": "stat / HEAD metadata",
+      "mcpfs": {
+        "name": "MCPFS stat (DO SQLite inode)",
+        "samples": 15,
+        "minMs": 77.272,
+        "p50Ms": 85.565,
+        "p90Ms": 112.49,
+        "p95Ms": 113.019,
+        "p99Ms": 113.019,
+        "maxMs": 113.019,
+        "meanMs": 93.142,
+        "totalMs": 1397.134,
+        "opsPerSec": 10.7
+      },
+      "rawR2": {
+        "name": "Raw R2 HEAD (S3 API)",
+        "samples": 15,
+        "minMs": 278.764,
+        "p50Ms": 302.203,
+        "p90Ms": 700.747,
+        "p95Ms": 780.609,
+        "p99Ms": 780.609,
+        "maxMs": 780.609,
+        "meanMs": 426.091,
+        "totalMs": 6391.372,
+        "opsPerSec": 2.3
+      },
+      "speedup": "3.53x"
+    },
+    {
+      "operation": "readdir (30 entries)",
+      "mcpfs": {
+        "name": "MCPFS ls /dir30 (30 files)",
+        "samples": 15,
+        "minMs": 81.504,
+        "p50Ms": 86.663,
+        "p90Ms": 108.067,
+        "p95Ms": 109.984,
+        "p99Ms": 109.984,
+        "maxMs": 109.984,
+        "meanMs": 91.404,
+        "totalMs": 1371.062,
+        "opsPerSec": 10.9
+      },
+      "note": "Single indexed SQLite dentry scan"
+    },
+    {
+      "operation": "Rename file",
+      "mcpfs": {
+        "name": "MCPFS atomic rename",
+        "samples": 12,
+        "minMs": 78.725,
+        "p50Ms": 88.204,
+        "p90Ms": 104.248,
+        "p95Ms": 143.922,
+        "p99Ms": 143.922,
+        "maxMs": 143.922,
+        "meanMs": 95.27,
+        "totalMs": 1143.252,
+        "opsPerSec": 10.5
+      },
+      "rawR2": {
+        "name": "Raw R2 copy+delete (non-atomic)",
+        "samples": 8,
+        "minMs": 1132.561,
+        "p50Ms": 1164.068,
+        "p90Ms": 1836.929,
+        "p95Ms": 1836.929,
+        "p99Ms": 1836.929,
+        "maxMs": 1836.929,
+        "meanMs": 1266.914,
+        "totalMs": 10135.324,
+        "opsPerSec": 0.8
+      },
+      "speedup": "13.20x",
+      "note": "Atomic 1-tx SQLite dentry swap vs multi-call R2 copy+delete"
+    },
+    {
+      "operation": "Write 256 KiB (unique data)",
+      "mcpfs": {
+        "name": "MCPFS write 256 KiB (cold FastCDC -> R2)",
+        "samples": 6,
+        "minMs": 501.958,
+        "p50Ms": 580.134,
+        "p90Ms": 634.626,
+        "p95Ms": 634.626,
+        "p99Ms": 634.626,
+        "maxMs": 634.626,
+        "meanMs": 577.153,
+        "totalMs": 3462.924,
+        "opsPerSec": 1.7,
+        "bytesPerOp": 262144,
+        "mbPerSec": 0.43
+      },
+      "rawR2": {
+        "name": "Raw R2 PUT 256 KiB (S3 API)",
+        "samples": 6,
+        "minMs": 506.864,
+        "p50Ms": 562.843,
+        "p90Ms": 800.281,
+        "p95Ms": 800.281,
+        "p99Ms": 800.281,
+        "maxMs": 800.281,
+        "meanMs": 620.83,
+        "totalMs": 3724.982,
+        "opsPerSec": 1.6,
+        "bytesPerOp": 262144,
+        "mbPerSec": 0.4
+      },
+      "speedup": "0.97x",
+      "note": "Includes FastCDC chunking + R2 conditional PUT + SQLite commit"
+    },
+    {
+      "operation": "Write 256 KiB (duplicate content)",
+      "mcpfs": {
+        "name": "MCPFS write 256 KiB (CAS dedup hit)",
+        "samples": 8,
+        "minMs": 203.022,
+        "p50Ms": 209.775,
+        "p90Ms": 317.517,
+        "p95Ms": 317.517,
+        "p99Ms": 317.517,
+        "maxMs": 317.517,
+        "meanMs": 232.353,
+        "totalMs": 1858.835,
+        "opsPerSec": 4.3,
+        "bytesPerOp": 262144,
+        "mbPerSec": 1.08
+      },
+      "rawR2": {
+        "name": "Raw R2 PUT 256 KiB (S3 API)",
+        "samples": 6,
+        "minMs": 506.864,
+        "p50Ms": 562.843,
+        "p90Ms": 800.281,
+        "p95Ms": 800.281,
+        "p99Ms": 800.281,
+        "maxMs": 800.281,
+        "meanMs": 620.83,
+        "totalMs": 3724.982,
+        "opsPerSec": 1.6,
+        "bytesPerOp": 262144,
+        "mbPerSec": 0.4
+      },
+      "speedup": "2.68x",
+      "note": "0 R2 PUTs (deduplicated via SHA-256 CAS)"
+    },
+    {
+      "operation": "Read 256 KiB (warm)",
+      "mcpfs": {
+        "name": "MCPFS read 256 KiB (DO hot cache hit)",
+        "samples": 10,
+        "minMs": 119.559,
+        "p50Ms": 209.341,
+        "p90Ms": 233.45,
+        "p95Ms": 241.601,
+        "p99Ms": 241.601,
+        "maxMs": 241.601,
+        "meanMs": 196.894,
+        "totalMs": 1968.97,
+        "opsPerSec": 5.1,
+        "bytesPerOp": 262144,
+        "mbPerSec": 1.27
+      },
+      "rawR2": {
+        "name": "Raw R2 GET 256 KiB (S3 API)",
+        "samples": 10,
+        "minMs": 233.635,
+        "p50Ms": 270.812,
+        "p90Ms": 325.899,
+        "p95Ms": 328.431,
+        "p99Ms": 328.431,
+        "maxMs": 328.431,
+        "meanMs": 280.655,
+        "totalMs": 2806.56,
+        "opsPerSec": 3.6,
+        "bytesPerOp": 262144,
+        "mbPerSec": 0.89
+      },
+      "speedup": "1.29x",
+      "note": "Served from DO chunk LRU without R2 round-trip"
+    },
+    {
+      "operation": "Fork 2 MiB workspace (x25 agents)",
+      "mcpfs": {
+        "name": "Cloud O(1) CoW fork (2 MiB workspace)",
+        "samples": 25,
+        "minMs": 79.444,
+        "p50Ms": 83.427,
+        "p90Ms": 109.156,
+        "p95Ms": 141.523,
+        "p99Ms": 415.858,
+        "maxMs": 415.858,
+        "meanMs": 103.56,
+        "totalMs": 2589.041,
+        "opsPerSec": 9.7
+      },
+      "note": "96.15% storage saved (2.00 MiB physical vs 52.00 MiB logical)"
+    },
+    {
+      "operation": "O(1) snapshot",
+      "mcpfs": {
+        "name": "Cloud O(1) snapshot",
+        "samples": 10,
+        "minMs": 77.614,
+        "p50Ms": 84.297,
+        "p90Ms": 87.898,
+        "p95Ms": 97.347,
+        "p99Ms": 97.347,
+        "maxMs": 97.347,
+        "meanMs": 84.786,
+        "totalMs": 847.877,
+        "opsPerSec": 11.8
+      }
+    },
+    {
+      "operation": "MCP JSON-RPC tools/call (fs_read)",
+      "mcpfs": {
+        "name": "Cloud MCP POST /mcp (fs_read)",
+        "samples": 12,
+        "minMs": 77.778,
+        "p50Ms": 80.434,
+        "p90Ms": 101.114,
+        "p95Ms": 138.048,
+        "p99Ms": 138.048,
+        "maxMs": 138.048,
+        "meanMs": 87.422,
+        "totalMs": 1049.08,
+        "opsPerSec": 11.4
+      },
+      "note": "Full JSON-RPC 2.0 Streamable HTTP MCP round-trip"
+    },
+    {
+      "operation": "4-layer search (DO + D1 FTS5)",
+      "mcpfs": {
+        "name": "Cloud 4-layer search (DO + D1 FTS5 + R2)",
+        "samples": 12,
+        "minMs": 102.756,
+        "p50Ms": 109.286,
+        "p90Ms": 114.782,
+        "p95Ms": 116.409,
+        "p99Ms": 116.409,
+        "maxMs": 116.409,
+        "meanMs": 109.586,
+        "totalMs": 1315.038,
+        "opsPerSec": 9.1
+      },
+      "note": "Parallel L0:cwd + L1:tree + L2:D1 FTS5 BM25"
+    },
+    {
+      "operation": "Parallel batchRead (10 files)",
+      "mcpfs": {
+        "name": "Cloud parallel batchRead (10 files)",
+        "samples": 10,
+        "minMs": 80.721,
+        "p50Ms": 84.571,
+        "p90Ms": 88.501,
+        "p95Ms": 90.083,
+        "p99Ms": 90.083,
+        "maxMs": 90.083,
+        "meanMs": 85.298,
+        "totalMs": 852.994,
+        "opsPerSec": 11.7
+      },
+      "note": "Single HTTP call, parallel DO reads inside isolate"
+    },
+    {
+      "operation": "Surgical copyLines (X..Y)",
+      "mcpfs": {
+        "name": "Cloud copyLines (L2..L4 -> file)",
+        "samples": 8,
+        "minMs": 88.821,
+        "p50Ms": 95.436,
+        "p90Ms": 102.625,
+        "p95Ms": 102.625,
+        "p99Ms": 102.625,
+        "maxMs": 102.625,
+        "meanMs": 95.787,
+        "totalMs": 766.301,
+        "opsPerSec": 10.4
+      },
+      "note": "Server-side line slice + atomic write"
+    },
+    {
+      "operation": "Occurrence search (regex + context)",
+      "mcpfs": {
+        "name": "Cloud searchOccurrences (regex + context)",
+        "samples": 10,
+        "minMs": 77.667,
+        "p50Ms": 81.103,
+        "p90Ms": 85.366,
+        "p95Ms": 90.004,
+        "p99Ms": 90.004,
+        "maxMs": 90.004,
+        "meanMs": 82.624,
+        "totalMs": 826.248,
+        "opsPerSec": 12.1
+      },
+      "note": "Parallel regex + surrounding context lines"
+    },
+    {
+      "operation": "15 parallel agent writes",
+      "mcpfs": {
+        "name": "Cloud 15 concurrent agent writes",
+        "samples": 15,
+        "minMs": 108.801,
+        "p50Ms": 204.259,
+        "p90Ms": 444.17,
+        "p95Ms": 543.206,
+        "p99Ms": 543.206,
+        "maxMs": 543.206,
+        "meanMs": 229.883,
+        "totalMs": 543.994,
+        "opsPerSec": 27.6
+      },
+      "note": "All 15 serialized cleanly in 543.994 ms wall time"
+    }
+  ],
+  "cloudForkDedup": {
+    "branches": 26,
+    "logicalAllBranchesBytes": 54526367,
+    "physicalCasBytes": 2097152,
+    "dedupSavingsBytes": 52428800,
+    "dedupSavingsPct": 96.15
+  }
+}

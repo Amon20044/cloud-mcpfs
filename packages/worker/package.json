@@ -1,0 +1,15 @@
+{
+  "name": "@mcpfs/worker",
+  "version": "1.0.0",
+  "description": "Cloudflare Workers + SQLite Durable Objects + R2 edge host for Cloud MCPFS",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@mcpfs/core": "workspace:*"
+  }
+}
