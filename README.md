@@ -162,6 +162,14 @@ const langchain = toLangChainTools(client);
 - [skills/cloud-mcpfs/SKILL.md](./skills/cloud-mcpfs/SKILL.md) — Agent Skill package with progressive references.
 - [BENCHMARKS.md](./BENCHMARKS.md) — Raw local & live Cloudflare edge benchmark results.
 
+## Glama MCP Listing
+
+Explore Cloud-MCPFS on [Glama](https://glama.ai/mcp/servers/Amon20044/cloud-mcpfs) to browse all 56 tools, review the quality score, or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector).
+
+<a href="https://glama.ai/mcp/servers/Amon20044/cloud-mcpfs">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/Amon20044/cloud-mcpfs/badge" alt="Cloud-MCPFS MCP server" />
+</a>
+
 ## License
 
 MIT © 2026 Amon Sharma
