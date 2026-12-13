@@ -121,4 +121,44 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts
   ON audit_log (id DESC);
+
+-- Idempotent mutation replay ledger (prevents duplicate agent retries from re-applying edits)
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key         TEXT PRIMARY KEY,
+  op          TEXT NOT NULL,
+  branch      TEXT NOT NULL,
+  path        TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  created_at  INTEGER NOT NULL
+);
+
+-- Branch-scoped versioned POSIX extended attributes (setfattr / getfattr / listxattr / removexattr)
+CREATE TABLE IF NOT EXISTS xattrs (
+  branch_id   INTEGER NOT NULL,
+  ino         INTEGER NOT NULL,
+  name        TEXT NOT NULL,
+  seq         INTEGER NOT NULL,
+  value       TEXT,
+  deleted     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (branch_id, ino, name, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_xattrs_lookup
+  ON xattrs (branch_id, ino, name, seq DESC);
+
+-- Reversible trash ledger (allows safe undo of deleted files/directories before GC)
+CREATE TABLE IF NOT EXISTS trash_entries (
+  id            TEXT PRIMARY KEY,
+  branch_id     INTEGER NOT NULL,
+  original_path TEXT NOT NULL,
+  parent_ino    INTEGER NOT NULL,
+  name          TEXT NOT NULL,
+  child_ino     INTEGER NOT NULL,
+  deleted_at    INTEGER NOT NULL,
+  deleted_by    TEXT NOT NULL,
+  restored_at   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_trash_branch
+  ON trash_entries (branch_id, restored_at, deleted_at DESC);
 `;

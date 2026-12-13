@@ -177,13 +177,14 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
         const expectedVersion = url.searchParams.has("expectedVersion")
           ? Number(url.searchParams.get("expectedVersion"))
           : undefined;
+        const idempotencyKey = url.searchParams.get("idempotencyKey") ?? req.headers.get("idempotency-key") ?? undefined;
         const mode = url.searchParams.has("mode") ? Number(url.searchParams.get("mode")) : undefined;
         const createParents = url.searchParams.get("createParents") !== "false";
         const offsetParam = url.searchParams.get("offset");
         const st =
           offsetParam !== null
-            ? await vfs.pwrite(pathParam, bytes, Number(offsetParam), { branch, expectedVersion, mode, createParents, actor })
-            : await vfs.writeFile(pathParam, bytes, { branch, expectedVersion, mode, createParents, actor });
+            ? await vfs.pwrite(pathParam, bytes, Number(offsetParam), { branch, expectedVersion, idempotencyKey, mode, createParents, actor })
+            : await vfs.writeFile(pathParam, bytes, { branch, expectedVersion, idempotencyKey, mode, createParents, actor });
         return jsonResp(st, 200);
       }
       if (req.method === "POST") {
@@ -373,17 +374,135 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
       );
     }
     if (sub === "/fs/search" && req.method === "GET") {
+      const extsParam = url.searchParams.get("extensions");
+      const exclParam = url.searchParams.get("exclude");
       return jsonResp(
         await vfs.search(url.searchParams.get("q") ?? "", {
           branch,
           cwd: url.searchParams.get("cwd") ?? "/",
+          pathPrefix: url.searchParams.get("pathPrefix") ?? undefined,
+          mode: (url.searchParams.get("mode") as "quick" | "balanced" | "deep" | "adaptive" | null) ?? undefined,
           glob: url.searchParams.get("glob") ?? undefined,
+          extensions: extsParam ? extsParam.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+          exclude: exclParam ? exclParam.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+          minSize: url.searchParams.has("minSize") ? Number(url.searchParams.get("minSize")) : undefined,
+          maxSize: url.searchParams.has("maxSize") ? Number(url.searchParams.get("maxSize")) : undefined,
           limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
           deepScan: url.searchParams.get("deepScan") === "true",
+          deadlineMs: url.searchParams.has("deadlineMs") ? Number(url.searchParams.get("deadlineMs")) : undefined,
+          maxScanBytes: url.searchParams.has("maxScanBytes") ? Number(url.searchParams.get("maxScanBytes")) : undefined,
+          maxStorageRequests: url.searchParams.has("maxStorageRequests")
+            ? Number(url.searchParams.get("maxStorageRequests"))
+            : undefined,
           actor,
         }),
         200,
       );
+    }
+    if (sub === "/fs/prepend" && req.method === "POST") {
+      const b = (await req.json()) as { path: string; content: string; expectedVersion?: number; idempotencyKey?: string; branch?: string };
+      return jsonResp(
+        await vfs.prepend(b.path, b.content, {
+          branch: b.branch ?? branch,
+          expectedVersion: b.expectedVersion,
+          idempotencyKey: b.idempotencyKey,
+          actor,
+        }),
+        200,
+      );
+    }
+    if (sub === "/fs/move-lines" && req.method === "POST") {
+      const b = (await req.json()) as {
+        srcPath: string;
+        dstPath: string;
+        startLine: number;
+        endLine: number;
+        insertMode?: "overwrite" | "append" | "insert";
+        insertAfterLine?: number;
+        idempotencyKey?: string;
+        branch?: string;
+      };
+      return jsonResp(
+        await vfs.moveLines(b.srcPath, b.dstPath, {
+          branch: b.branch ?? branch,
+          startLine: b.startLine,
+          endLine: b.endLine,
+          insertMode: b.insertMode,
+          insertAfterLine: b.insertAfterLine,
+          idempotencyKey: b.idempotencyKey,
+          actor,
+        }),
+        200,
+      );
+    }
+    if (sub === "/fs/preview-patch" && req.method === "POST") {
+      const b = (await req.json()) as { path: string; patch: string; branch?: string };
+      return jsonResp(await vfs.previewPatch(b.path, b.patch, { branch: b.branch ?? branch, actor }), 200);
+    }
+    if (sub === "/fs/apply-patch" && req.method === "POST") {
+      const b = (await req.json()) as { path: string; patch: string; expectedVersion?: number; idempotencyKey?: string; branch?: string };
+      return jsonResp(
+        await vfs.applyPatch(b.path, b.patch, {
+          branch: b.branch ?? branch,
+          expectedVersion: b.expectedVersion,
+          idempotencyKey: b.idempotencyKey,
+          actor,
+        }),
+        200,
+      );
+    }
+    if (sub === "/fs/checksum" && req.method === "GET") {
+      const expected = url.searchParams.get("expected");
+      return jsonResp(
+        expected
+          ? await vfs.verifyChecksum(pathParam, expected, { branch, actor })
+          : await vfs.checksum(pathParam, { branch, actor }),
+        200,
+      );
+    }
+    if (sub === "/fs/versions" && req.method === "GET") {
+      const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined;
+      return jsonResp({ path: pathParam, branch, versions: vfs.listVersions(pathParam, { branch, limit, actor }) }, 200);
+    }
+    if (sub === "/fs/versions/restore" && req.method === "POST") {
+      const b = (await req.json()) as { path: string; version: number; expectedVersion?: number; branch?: string };
+      return jsonResp(
+        await vfs.restoreVersion(b.path, b.version, {
+          branch: b.branch ?? branch,
+          expectedVersion: b.expectedVersion,
+          actor,
+        }),
+        200,
+      );
+    }
+    if (sub === "/fs/trash" && req.method === "POST") {
+      const b = (await req.json()) as { path: string; branch?: string };
+      return jsonResp(vfs.trash(b.path, { branch: b.branch ?? branch, actor }), 200);
+    }
+    if (sub === "/fs/trash" && req.method === "GET") {
+      const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined;
+      return jsonResp({ entries: vfs.listTrash({ branch, limit, actor }) }, 200);
+    }
+    if (sub === "/fs/trash/restore" && req.method === "POST") {
+      const b = (await req.json()) as { trashId: string; restorePath?: string };
+      return jsonResp(vfs.restoreTrash(b.trashId, { restorePath: b.restorePath, actor }), 200);
+    }
+    if (sub === "/fs/xattr" && req.method === "GET") {
+      const name = url.searchParams.get("name");
+      return jsonResp(
+        name
+          ? { path: pathParam, name, value: vfs.getXattr(pathParam, name, { branch, actor }) }
+          : { path: pathParam, attributes: vfs.listXattr(pathParam, { branch, actor }) },
+        200,
+      );
+    }
+    if (sub === "/fs/xattr" && req.method === "POST") {
+      const b = (await req.json()) as { path: string; name: string; value?: string; remove?: boolean; branch?: string };
+      if (b.remove || b.value === undefined) {
+        vfs.removeXattr(b.path, b.name, { branch: b.branch ?? branch, actor });
+        return jsonResp({ ok: true, removed: b.name }, 200);
+      }
+      return jsonResp(vfs.setXattr(b.path, b.name, b.value, { branch: b.branch ?? branch, actor }), 200);
     }
     if (sub === "/fs/diff-files" && req.method === "GET") {
       return jsonResp(

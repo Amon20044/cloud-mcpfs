@@ -3,20 +3,25 @@ import {
   type AuditEvent,
   type BranchInfo,
   type CatResult,
+  type ChecksumResult,
   type DiffEntry,
   type Dirent,
   type DuEntry,
   type FileDiffResult,
+  type FileVersionInfo,
   type GcReport,
   type GrepMatch,
   type LayeredSearchResult,
   type LockInfo,
   type MergeResult,
   type OccurrenceSearchResult,
+  type PatchPreviewResult,
   type PosixCode,
+  type SearchMode,
   type SnapshotInfo,
   type Stat,
   type StatFs,
+  type TrashEntry,
   type WcResult,
 } from "@mcpfs/core";
 
@@ -132,7 +137,7 @@ export class McpfsClient {
   async writeFile(
     path: string,
     content: Uint8Array | string,
-    opts?: { branch?: string; createParents?: boolean; expectedVersion?: number; mode?: number; offset?: number },
+    opts?: { branch?: string; createParents?: boolean; expectedVersion?: number; idempotencyKey?: string; mode?: number; offset?: number },
   ): Promise<Stat> {
     const data = typeof content === "string" ? new TextEncoder().encode(content) : content;
     const body = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
@@ -144,6 +149,7 @@ export class McpfsClient {
         branch: opts?.branch ?? this.defaultBranch,
         createParents: opts?.createParents ?? true,
         expectedVersion: opts?.expectedVersion,
+        idempotencyKey: opts?.idempotencyKey,
         mode: opts?.mode,
         offset: opts?.offset,
       }),
@@ -366,17 +372,162 @@ export class McpfsClient {
 
   search(
     query: string,
-    opts?: { cwd?: string; glob?: string; limit?: number; deepScan?: boolean; branch?: string },
+    opts?: {
+      cwd?: string;
+      pathPrefix?: string;
+      mode?: SearchMode;
+      glob?: string;
+      extensions?: string[];
+      exclude?: string[];
+      minSize?: number;
+      maxSize?: number;
+      limit?: number;
+      deepScan?: boolean;
+      deadlineMs?: number;
+      maxScanBytes?: number;
+      maxStorageRequests?: number;
+      branch?: string;
+    },
   ): Promise<LayeredSearchResult> {
     return this.requestJson("GET", "/fs/search", {
       params: {
         q: query,
         cwd: opts?.cwd ?? "/",
+        pathPrefix: opts?.pathPrefix,
+        mode: opts?.mode,
         glob: opts?.glob,
+        extensions: opts?.extensions?.join(","),
+        exclude: opts?.exclude?.join(","),
+        minSize: opts?.minSize,
+        maxSize: opts?.maxSize,
         limit: opts?.limit,
         deepScan: opts?.deepScan,
+        deadlineMs: opts?.deadlineMs,
+        maxScanBytes: opts?.maxScanBytes,
+        maxStorageRequests: opts?.maxStorageRequests,
         branch: opts?.branch ?? this.defaultBranch,
       },
+    });
+  }
+
+  prepend(
+    path: string,
+    content: string,
+    opts?: { expectedVersion?: number; idempotencyKey?: string; branch?: string },
+  ): Promise<Stat> {
+    return this.requestJson("POST", "/fs/prepend", {
+      body: { path, content, ...opts, branch: opts?.branch ?? this.defaultBranch },
+    });
+  }
+
+  moveLines(
+    srcPath: string,
+    dstPath: string,
+    opts: {
+      startLine: number;
+      endLine: number;
+      insertMode?: "overwrite" | "append" | "insert";
+      insertAfterLine?: number;
+      idempotencyKey?: string;
+      branch?: string;
+    },
+  ): Promise<{ srcStat: Stat; dstStat: Stat; movedLines: number; content: string }> {
+    return this.requestJson("POST", "/fs/move-lines", {
+      body: { srcPath, dstPath, ...opts, branch: opts.branch ?? this.defaultBranch },
+    });
+  }
+
+  previewPatch(path: string, patch: string, opts?: { branch?: string }): Promise<PatchPreviewResult> {
+    return this.requestJson("POST", "/fs/preview-patch", {
+      body: { path, patch, branch: opts?.branch ?? this.defaultBranch },
+    });
+  }
+
+  applyPatch(
+    path: string,
+    patch: string,
+    opts?: { expectedVersion?: number; idempotencyKey?: string; branch?: string },
+  ): Promise<{ stat: Stat; hunksApplied: number; added: number; removed: number }> {
+    return this.requestJson("POST", "/fs/apply-patch", {
+      body: { path, patch, ...opts, branch: opts?.branch ?? this.defaultBranch },
+    });
+  }
+
+  checksum(path: string, opts?: { branch?: string }): Promise<ChecksumResult> {
+    return this.requestJson("GET", "/fs/checksum", {
+      params: { path, branch: opts?.branch ?? this.defaultBranch },
+    });
+  }
+
+  verifyChecksum(
+    path: string,
+    expectedSha256: string,
+    opts?: { branch?: string },
+  ): Promise<{ valid: boolean; path: string; expected: string; actual: string; version: number }> {
+    return this.requestJson("GET", "/fs/checksum", {
+      params: { path, expected: expectedSha256, branch: opts?.branch ?? this.defaultBranch },
+    });
+  }
+
+  async listVersions(path: string, opts?: { limit?: number; branch?: string }): Promise<FileVersionInfo[]> {
+    const res = await this.requestJson<{ versions: FileVersionInfo[] }>("GET", "/fs/versions", {
+      params: { path, limit: opts?.limit, branch: opts?.branch ?? this.defaultBranch },
+    });
+    return res.versions;
+  }
+
+  restoreVersion(
+    path: string,
+    version: number,
+    opts?: { expectedVersion?: number; branch?: string },
+  ): Promise<{ stat: Stat; restoredFromVersion: number }> {
+    return this.requestJson("POST", "/fs/versions/restore", {
+      body: { path, version, expectedVersion: opts?.expectedVersion, branch: opts?.branch ?? this.defaultBranch },
+    });
+  }
+
+  trash(path: string, opts?: { branch?: string }): Promise<TrashEntry> {
+    return this.requestJson("POST", "/fs/trash", {
+      body: { path, branch: opts?.branch ?? this.defaultBranch },
+    });
+  }
+
+  async listTrash(opts?: { limit?: number; branch?: string }): Promise<TrashEntry[]> {
+    const res = await this.requestJson<{ entries: TrashEntry[] }>("GET", "/fs/trash", {
+      params: { limit: opts?.limit, branch: opts?.branch ?? this.defaultBranch },
+    });
+    return res.entries;
+  }
+
+  restoreTrash(trashId: string, opts?: { restorePath?: string }): Promise<{ restoredPath: string; branch: string; stat: Stat }> {
+    return this.requestJson("POST", "/fs/trash/restore", {
+      body: { trashId, restorePath: opts?.restorePath },
+    });
+  }
+
+  setXattr(path: string, name: string, value: string, opts?: { branch?: string }): Promise<{ path: string; name: string; value: string }> {
+    return this.requestJson("POST", "/fs/xattr", {
+      body: { path, name, value, branch: opts?.branch ?? this.defaultBranch },
+    });
+  }
+
+  async getXattr(path: string, name: string, opts?: { branch?: string }): Promise<string | null> {
+    const res = await this.requestJson<{ value: string | null }>("GET", "/fs/xattr", {
+      params: { path, name, branch: opts?.branch ?? this.defaultBranch },
+    });
+    return res.value;
+  }
+
+  async listXattr(path: string, opts?: { branch?: string }): Promise<Record<string, string>> {
+    const res = await this.requestJson<{ attributes: Record<string, string> }>("GET", "/fs/xattr", {
+      params: { path, branch: opts?.branch ?? this.defaultBranch },
+    });
+    return res.attributes;
+  }
+
+  async removeXattr(path: string, name: string, opts?: { branch?: string }): Promise<void> {
+    await this.requestJson("POST", "/fs/xattr", {
+      body: { path, name, remove: true, branch: opts?.branch ?? this.defaultBranch },
     });
   }
 

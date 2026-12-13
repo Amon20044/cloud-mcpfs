@@ -166,11 +166,52 @@ export interface DuEntry {
   files: number;
 }
 
+export interface FileVersionInfo {
+  version: number;
+  seq: number;
+  size: number;
+  contentHash: string | null;
+  storage: "none" | "inline" | "cas";
+  mtimeMs: number;
+}
+
+export interface TrashEntry {
+  id: string;
+  originalPath: string;
+  branch: string;
+  deletedAtMs: number;
+  deletedBy: string;
+  size: number;
+  type: "file" | "dir" | "symlink";
+}
+
+export interface PatchPreviewResult {
+  ok: boolean;
+  path: string;
+  branch: string;
+  hunksApplied: number;
+  added: number;
+  removed: number;
+  unified: string;
+  previewContent: string;
+}
+
+export interface ChecksumResult {
+  path: string;
+  branch: string;
+  algorithm: "sha256";
+  digest: string;
+  size: number;
+  version: number;
+}
+
 export interface WriteOptions {
   branch?: string;
   mode?: number;
   createParents?: boolean;
   expectedVersion?: number;
+  /** Optional deduplication key: retrying a mutation with the same key returns the cached result without re-applying. */
+  idempotencyKey?: string;
   actor?: ActorContext;
 }
 
@@ -1250,12 +1291,46 @@ export class LinuxVfsEngine {
    *  3. Commit inode + dentry + chunk manifest + `blobs` rows atomically in 1 SQLite tx,
    *     verifying `expectedVersion` (optimistic concurrency -> EAGAIN).
    */
+  private checkIdempotency<T>(key: string | undefined, op: string, branch: string, path: string): T | null {
+    if (!key) return null;
+    const row = this.sql.first<{ op: string; branch: string; path: string; result_json: string }>(
+      "SELECT op, branch, path, result_json FROM idempotency_keys WHERE key = ?",
+      key,
+    );
+    if (!row) return null;
+    if (row.op !== op || row.branch !== branch || row.path !== path) {
+      throw new PosixError(
+        "EEXIST",
+        `idempotency key '${key}' already used for ${row.op} on ${row.branch}:${row.path}`,
+        { path, syscall: op },
+      );
+    }
+    return JSON.parse(row.result_json) as T;
+  }
+
+  private saveIdempotency(key: string | undefined, op: string, branch: string, path: string, result: unknown): void {
+    if (!key) return;
+    this.sql.run(
+      `INSERT OR IGNORE INTO idempotency_keys (key, op, branch, path, result_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      key,
+      op,
+      branch,
+      path,
+      JSON.stringify(result),
+      this.now(),
+    );
+  }
+
   async writeFile(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
     const branchName = opts?.branch ?? this.config.defaultBranch;
     const actor = opts?.actor ?? DEFAULT_ACTOR;
     const norm = normalizePath(rawPath);
     assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "write" });
     if (norm === "/") throw new PosixError("EISDIR", "cannot write to root directory", { path: "/", syscall: "write" });
+
+    const cached = this.checkIdempotency<Stat>(opts?.idempotencyKey, "writeFile", branchName, norm);
+    if (cached) return cached;
 
     const data = typeof content === "string" ? UTF8_ENC.encode(content) : content;
     const isInline = data.byteLength <= this.inlineThreshold;
@@ -1400,7 +1475,9 @@ export class LinuxVfsEngine {
       }
       this.bumpHeadSeq(branch.id, seq);
       this.audit(actor, branchName, "write", norm, `${data.byteLength}B (${isInline ? "inline" : `${chunkRecords.length} chunks`})`);
-      return this.toStat({ ...nextRow, branch_id: branch.id, seq });
+      const outStat = this.toStat({ ...nextRow, branch_id: branch.id, seq });
+      this.saveIdempotency(opts?.idempotencyKey, "writeFile", branchName, norm, outStat);
+      return outStat;
     });
 
     this.emitWatch(finalSeq, branchName, isCreate ? "CREATE" : "MODIFY", norm, actor);
@@ -1534,10 +1611,15 @@ export class LinuxVfsEngine {
     newString: string,
     opts?: WriteOptions & { replaceAll?: boolean },
   ): Promise<{ stat: Stat; replacements: number }> {
-    const st = this.stat(rawPath, opts);
-    const text = await this.readText(rawPath, opts);
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const cached = this.checkIdempotency<{ stat: Stat; replacements: number }>(opts?.idempotencyKey, "editFile", branch, norm);
+    if (cached) return cached;
+
+    const st = this.stat(norm, opts);
+    const text = await this.readText(norm, opts);
     if (!oldString || !text.includes(oldString)) {
-      throw new PosixError("EINVAL", "target text not found in file", { path: rawPath, syscall: "edit" });
+      throw new PosixError("EINVAL", "target text not found in file", { path: norm, syscall: "edit" });
     }
     let replacements = 0;
     let updated: string;
@@ -1549,11 +1631,15 @@ export class LinuxVfsEngine {
       replacements = 1;
       updated = text.replace(oldString, newString);
     }
-    const nextStat = await this.writeFile(rawPath, updated, {
+    const nextStat = await this.writeFile(norm, updated, {
       ...opts,
+      branch,
       expectedVersion: opts?.expectedVersion ?? st.version,
+      idempotencyKey: undefined,
     });
-    return { stat: nextStat, replacements };
+    const out = { stat: nextStat, replacements };
+    this.saveIdempotency(opts?.idempotencyKey, "editFile", branch, norm, out);
+    return out;
   }
 
   /* ==================== Linux Search Tools: find, glob, grep, tree ==================== */
@@ -2233,6 +2319,27 @@ export class LinuxVfsEngine {
     for (const s of this.sql.all<{ branch_id: number; seq: number }>("SELECT branch_id, seq FROM snapshots")) {
       markChain(this.branchChain(this.getBranchById(s.branch_id), s.seq));
     }
+    // Keep CAS blobs alive for active (unrestored) trash entries so restoreTrash always succeeds
+    const activeTrash = this.sql.all<{ branch_id: number; child_ino: number }>(
+      "SELECT branch_id, child_ino FROM trash_entries WHERE restored_at IS NULL",
+    );
+    for (const t of activeTrash) {
+      const b = this.sql.first<BranchRow>("SELECT * FROM branches WHERE id = ?", t.branch_id);
+      if (!b) continue;
+      const chain = this.branchChain(b);
+      const node = this.readInodeAt(chain, t.child_ino);
+      if (!node) continue;
+      if (node.storage === "cas" && node.content_hash) liveContentHashes.add(node.content_hash);
+      if (isDir(node.mode)) {
+        const sub: { path: string; inode: InodeRow }[] = [];
+        this.walkAt(chain, "/", t.child_ino, sub, 64);
+        for (const item of sub) {
+          if (item.inode.storage === "cas" && item.inode.content_hash) {
+            liveContentHashes.add(item.inode.content_hash);
+          }
+        }
+      }
+    }
 
     const liveChunks = new Set<string>();
     for (const ch of liveContentHashes) {
@@ -2372,6 +2479,14 @@ export class LinuxVfsEngine {
   ): Promise<{ stat: Stat; oldLineCount: number; newLineCount: number }> {
     const branch = opts.branch ?? this.config.defaultBranch;
     const norm = normalizePath(rawPath);
+    const cached = this.checkIdempotency<{ stat: Stat; oldLineCount: number; newLineCount: number }>(
+      opts.idempotencyKey,
+      "editLines",
+      branch,
+      norm,
+    );
+    if (cached) return cached;
+
     const st = this.stat(norm, { branch, actor: opts.actor });
     const text = await this.readText(norm, { branch, actor: opts.actor });
     const lines = text === "" ? [] : text.split("\n");
@@ -2390,8 +2505,11 @@ export class LinuxVfsEngine {
       ...opts,
       branch,
       expectedVersion: opts.expectedVersion ?? st.version,
+      idempotencyKey: undefined,
     });
-    return { stat: nextStat, oldLineCount: removed, newLineCount: repLines.length };
+    const out = { stat: nextStat, oldLineCount: removed, newLineCount: repLines.length };
+    this.saveIdempotency(opts.idempotencyKey, "editLines", branch, norm, out);
+    return out;
   }
 
   /** Insert lines after `afterLine` (use `afterLine: 0` to prepend at the top of the file). */
@@ -2401,6 +2519,14 @@ export class LinuxVfsEngine {
   ): Promise<{ stat: Stat; insertedLines: number }> {
     const branch = opts.branch ?? this.config.defaultBranch;
     const norm = normalizePath(rawPath);
+    const cached = this.checkIdempotency<{ stat: Stat; insertedLines: number }>(
+      opts.idempotencyKey,
+      "insertLines",
+      branch,
+      norm,
+    );
+    if (cached) return cached;
+
     const st = this.stat(norm, { branch, actor: opts.actor });
     const text = await this.readText(norm, { branch, actor: opts.actor });
     const lines = text === "" ? [] : text.split("\n");
@@ -2411,8 +2537,11 @@ export class LinuxVfsEngine {
       ...opts,
       branch,
       expectedVersion: opts.expectedVersion ?? st.version,
+      idempotencyKey: undefined,
     });
-    return { stat: nextStat, insertedLines: add.length };
+    const out = { stat: nextStat, insertedLines: add.length };
+    this.saveIdempotency(opts.idempotencyKey, "insertLines", branch, norm, out);
+    return out;
   }
 
   /** Delete exact 1-indexed lines `[startLine, endLine]` atomically. */
@@ -2767,6 +2896,643 @@ export class LinuxVfsEngine {
       searchIndex: this.searchIndex,
       defaultBranch: this.config.defaultBranch,
       defaultConcurrency: this.config.maxSearchConcurrency,
+    });
+  }
+
+  /* ==================== Surgical Extensions: prepend, moveLines, unified patches, checksums, versions, trash, xattrs ==================== */
+
+  /** Prepend UTF-8 text or bytes to the beginning of a file (creating it if missing). */
+  async prepend(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const cached = this.checkIdempotency<Stat>(opts?.idempotencyKey, "prepend", branch, norm);
+    if (cached) return cached;
+
+    const prefix = typeof content === "string" ? UTF8_ENC.encode(content) : content;
+    let existing: Uint8Array = new Uint8Array(0);
+    let currentVersion: number | undefined;
+    try {
+      const st = this.stat(norm, { branch, actor: opts?.actor });
+      currentVersion = st.version;
+      existing = await this.readFile(norm, { branch, actor: opts?.actor });
+    } catch (e) {
+      if (!(e instanceof PosixError && e.code === "ENOENT")) throw e;
+    }
+    const next = new Uint8Array(prefix.byteLength + existing.byteLength);
+    next.set(prefix, 0);
+    next.set(existing, prefix.byteLength);
+    const stat = await this.writeFile(norm, next, {
+      ...opts,
+      branch,
+      createParents: opts?.createParents ?? true,
+      expectedVersion: opts?.expectedVersion ?? currentVersion,
+      idempotencyKey: undefined,
+    });
+    this.saveIdempotency(opts?.idempotencyKey, "prepend", branch, norm, stat);
+    return stat;
+  }
+
+  /** Move exact 1-indexed lines `[startLine..endLine]` from `srcPath` to `dstPath` (supports same-file or cross-file moves). */
+  async moveLines(
+    srcPath: string,
+    dstPath: string,
+    opts: WriteOptions & {
+      startLine: number;
+      endLine: number;
+      insertMode?: "overwrite" | "append" | "insert";
+      insertAfterLine?: number;
+      sourceBranch?: string;
+      targetBranch?: string;
+    },
+  ): Promise<{ srcStat: Stat; dstStat: Stat; movedLines: number; content: string }> {
+    const srcBranch = opts.sourceBranch ?? opts.branch ?? this.config.defaultBranch;
+    const dstBranch = opts.targetBranch ?? opts.branch ?? this.config.defaultBranch;
+    const srcNorm = normalizePath(srcPath);
+    const dstNorm = normalizePath(dstPath);
+    const cached = this.checkIdempotency<{ srcStat: Stat; dstStat: Stat; movedLines: number; content: string }>(
+      opts.idempotencyKey,
+      "moveLines",
+      dstBranch,
+      `${srcNorm}->${dstNorm}`,
+    );
+    if (cached) return cached;
+
+    if (srcNorm === dstNorm && srcBranch === dstBranch) {
+      const st = this.stat(srcNorm, { branch: srcBranch, actor: opts.actor });
+      const text = await this.readText(srcNorm, { branch: srcBranch, actor: opts.actor });
+      const lines = text === "" ? [] : text.split("\n");
+      const s = Math.max(1, Math.floor(opts.startLine));
+      const e = Math.min(lines.length, Math.floor(opts.endLine));
+      if (s > lines.length || e < s) {
+        throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine}`, {
+          path: srcNorm,
+          syscall: "moveLines",
+        });
+      }
+      const extracted = lines.splice(s - 1, e - s + 1);
+      let insertAt = lines.length;
+      if (opts.insertMode === "insert") {
+        const rawAfter = Math.max(0, Math.floor(opts.insertAfterLine ?? 0));
+        // Adjust target index if lines above it were removed
+        insertAt = rawAfter >= e ? rawAfter - extracted.length : Math.min(rawAfter, lines.length);
+      } else if (opts.insertMode === "overwrite") {
+        lines.length = 0;
+        insertAt = 0;
+      }
+      lines.splice(Math.max(0, Math.min(lines.length, insertAt)), 0, ...extracted);
+      const stat = await this.writeFile(srcNorm, lines.join("\n"), {
+        branch: srcBranch,
+        expectedVersion: opts.expectedVersion ?? st.version,
+        actor: opts.actor,
+      });
+      const result = { srcStat: stat, dstStat: stat, movedLines: extracted.length, content: extracted.join("\n") };
+      this.saveIdempotency(opts.idempotencyKey, "moveLines", dstBranch, `${srcNorm}->${dstNorm}`, result);
+      return result;
+    }
+
+    const copied = await this.copyLines(srcNorm, dstNorm, {
+      ...opts,
+      sourceBranch: srcBranch,
+      targetBranch: dstBranch,
+      idempotencyKey: undefined,
+    });
+    const deleted = await this.deleteLines(srcNorm, {
+      branch: srcBranch,
+      startLine: opts.startLine,
+      endLine: opts.endLine,
+      actor: opts.actor,
+    });
+    const result = {
+      srcStat: deleted.stat,
+      dstStat: copied.stat,
+      movedLines: copied.copiedLines,
+      content: copied.content,
+    };
+    this.saveIdempotency(opts.idempotencyKey, "moveLines", dstBranch, `${srcNorm}->${dstNorm}`, result);
+    return result;
+  }
+
+  /** Preview applying a standard unified diff (`@@ -a,b +c,d @@`) to a file without committing. */
+  async previewPatch(
+    rawPath: string,
+    unifiedDiff: string,
+    opts?: ReadOptions,
+  ): Promise<PatchPreviewResult> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const original = await this.readText(norm, { branch, actor: opts?.actor });
+    const origLines = original === "" ? [] : original.split("\n");
+    const patchLines = unifiedDiff.replace(/\r\n/g, "\n").split("\n");
+
+    interface Hunk {
+      oldStart: number;
+      oldCount: number;
+      newStart: number;
+      newCount: number;
+      body: string[];
+    }
+    const hunks: Hunk[] = [];
+    let current: Hunk | null = null;
+    for (const line of patchLines) {
+      const hdr = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+      if (hdr) {
+        if (current) hunks.push(current);
+        current = {
+          oldStart: Number(hdr[1]),
+          oldCount: hdr[2] !== undefined ? Number(hdr[2]) : 1,
+          newStart: Number(hdr[3]),
+          newCount: hdr[4] !== undefined ? Number(hdr[4]) : 1,
+          body: [],
+        };
+        continue;
+      }
+      if (!current) continue;
+      if (line.startsWith("\\ No newline")) continue;
+      if (line.startsWith(" ") || line.startsWith("+") || line.startsWith("-")) {
+        current.body.push(line);
+      }
+    }
+    if (current) hunks.push(current);
+    if (hunks.length === 0) {
+      throw new PosixError("EINVAL", "unified diff contains no valid @@ hunks", { path: norm, syscall: "applyPatch" });
+    }
+
+    const out: string[] = [];
+    let origCursor = 0; // 0-indexed into origLines
+    let added = 0;
+    let removed = 0;
+
+    for (const hunk of hunks) {
+      const targetIdx = Math.max(0, hunk.oldStart - 1);
+      if (targetIdx < origCursor || targetIdx > origLines.length) {
+        throw new PosixError("EAGAIN", `patch hunk at line ${hunk.oldStart} out of bounds`, {
+          path: norm,
+          syscall: "applyPatch",
+        });
+      }
+      while (origCursor < targetIdx) {
+        out.push(origLines[origCursor++]!);
+      }
+      for (const hLine of hunk.body) {
+        const tag = hLine[0];
+        const body = hLine.slice(1);
+        if (tag === " ") {
+          if (origCursor >= origLines.length || origLines[origCursor] !== body) {
+            throw new PosixError(
+              "EAGAIN",
+              `patch context mismatch at line ${origCursor + 1}: expected '${body}', found '${origLines[origCursor] ?? "<EOF>"}'`,
+              { path: norm, syscall: "applyPatch" },
+            );
+          }
+          out.push(origLines[origCursor++]!);
+        } else if (tag === "-") {
+          if (origCursor >= origLines.length || origLines[origCursor] !== body) {
+            throw new PosixError(
+              "EAGAIN",
+              `patch delete mismatch at line ${origCursor + 1}: expected '${body}', found '${origLines[origCursor] ?? "<EOF>"}'`,
+              { path: norm, syscall: "applyPatch" },
+            );
+          }
+          origCursor++;
+          removed++;
+        } else if (tag === "+") {
+          out.push(body);
+          added++;
+        }
+      }
+    }
+    while (origCursor < origLines.length) {
+      out.push(origLines[origCursor++]!);
+    }
+
+    return {
+      ok: true,
+      path: norm,
+      branch,
+      hunksApplied: hunks.length,
+      added,
+      removed,
+      unified: unifiedDiff,
+      previewContent: out.join("\n"),
+    };
+  }
+
+  /** Atomically apply a verified unified diff patch with optimistic version check and optional idempotency key. */
+  async applyPatch(
+    rawPath: string,
+    unifiedDiff: string,
+    opts?: WriteOptions,
+  ): Promise<{ stat: Stat; hunksApplied: number; added: number; removed: number }> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const cached = this.checkIdempotency<{ stat: Stat; hunksApplied: number; added: number; removed: number }>(
+      opts?.idempotencyKey,
+      "applyPatch",
+      branch,
+      norm,
+    );
+    if (cached) return cached;
+
+    const st = this.stat(norm, { branch, actor: opts?.actor });
+    const preview = await this.previewPatch(norm, unifiedDiff, { branch, actor: opts?.actor });
+    const nextStat = await this.writeFile(norm, preview.previewContent, {
+      ...opts,
+      branch,
+      expectedVersion: opts?.expectedVersion ?? st.version,
+      idempotencyKey: undefined,
+    });
+    const res = {
+      stat: nextStat,
+      hunksApplied: preview.hunksApplied,
+      added: preview.added,
+      removed: preview.removed,
+    };
+    this.saveIdempotency(opts?.idempotencyKey, "applyPatch", branch, norm, res);
+    return res;
+  }
+
+  /** Compute or retrieve the SHA-256 content integrity digest of a file. */
+  async checksum(rawPath: string, opts?: ReadOptions): Promise<ChecksumResult> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const st = this.stat(norm, { branch, actor: opts?.actor });
+    if (st.type !== "file") {
+      throw new PosixError("EISDIR", "checksum requires a regular file", { path: norm, syscall: "checksum" });
+    }
+    const digest = st.contentHash ?? (await sha256Hex(await this.readFile(norm, { branch, actor: opts?.actor })));
+    return { path: norm, branch, algorithm: "sha256", digest, size: st.size, version: st.version };
+  }
+
+  /** Verify a file's SHA-256 digest against an expected hex string. */
+  async verifyChecksum(
+    rawPath: string,
+    expectedSha256: string,
+    opts?: ReadOptions,
+  ): Promise<{ valid: boolean; path: string; expected: string; actual: string; version: number }> {
+    const res = await this.checksum(rawPath, opts);
+    const expected = expectedSha256.replace(/^sha256:/i, "").trim().toLowerCase();
+    return {
+      valid: res.digest.toLowerCase() === expected,
+      path: res.path,
+      expected,
+      actual: res.digest,
+      version: res.version,
+    };
+  }
+
+  /** List historical versions of a file recorded in append-only `inode_revs`. */
+  listVersions(rawPath: string, opts?: ReadOptions & { limit?: number }): FileVersionInfo[] {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "listVersions" });
+    const branch = this.getBranch(branchName);
+    const chain = this.branchChain(branch);
+    const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "listVersions" });
+    const limit = Math.max(1, Math.min(opts?.limit ?? 50, 200));
+
+    const seenVersions = new Map<number, FileVersionInfo>();
+    for (const s of chain) {
+      const rows = this.sql.all<InodeRow>(
+        "SELECT * FROM inode_revs WHERE branch_id = ? AND ino = ? AND seq <= ? AND deleted = 0 ORDER BY seq DESC",
+        s.branchId,
+        target.ino,
+        s.maxSeq,
+      );
+      for (const r of rows) {
+        if (!seenVersions.has(r.version)) {
+          seenVersions.set(r.version, {
+            version: r.version,
+            seq: r.seq,
+            size: r.size,
+            contentHash: r.content_hash,
+            storage: r.storage,
+            mtimeMs: r.mtime_ms,
+          });
+        }
+      }
+    }
+    return [...seenVersions.values()].sort((a, b) => b.version - a.version).slice(0, limit);
+  }
+
+  /** Restore a historical version of a file as a new forward revision (non-destructive history!). */
+  async restoreVersion(
+    rawPath: string,
+    version: number,
+    opts?: WriteOptions,
+  ): Promise<{ stat: Stat; restoredFromVersion: number }> {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "restoreVersion" });
+
+    const branch = this.getBranch(branchName);
+    const chain = this.branchChain(branch);
+    const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "restoreVersion" });
+    if (!isFile(target.inode.mode)) {
+      throw new PosixError("EISDIR", "restoreVersion requires a regular file", { path: norm, syscall: "restoreVersion" });
+    }
+
+    let historical: InodeRow | null = null;
+    for (const s of chain) {
+      const row = this.sql.first<InodeRow>(
+        "SELECT * FROM inode_revs WHERE branch_id = ? AND ino = ? AND version = ? AND seq <= ? AND deleted = 0 ORDER BY seq DESC LIMIT 1",
+        s.branchId,
+        target.ino,
+        version,
+        s.maxSeq,
+      );
+      if (row) {
+        historical = row;
+        break;
+      }
+    }
+    if (!historical) {
+      throw new PosixError("ENOENT", `version ${version} not found for '${norm}'`, {
+        path: norm,
+        syscall: "restoreVersion",
+      });
+    }
+
+    const bytes = await this.materializeInode(historical);
+    const nextStat = await this.writeFile(norm, bytes, {
+      ...opts,
+      branch: branchName,
+      expectedVersion: opts?.expectedVersion ?? target.inode.version,
+    });
+    this.audit(actor, branchName, "restore_version", norm, `v${version} -> v${nextStat.version}`);
+    return { stat: nextStat, restoredFromVersion: version };
+  }
+
+  /** Reversible deletion: unlink dentry while preserving inode + CAS blobs in `trash_entries`. */
+  trash(rawPath: string, opts?: { branch?: string; actor?: ActorContext }): TrashEntry {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "trash" });
+    if (norm === "/") throw new PosixError("EINVAL", "cannot trash root directory", { path: "/", syscall: "trash" });
+
+    let seq = 0;
+    const entry = this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      this.checkWriteLock(branch.id, norm, actor);
+      const chain = this.branchChain(branch);
+      const target = this.resolveAt(chain, norm, { followLastSymlink: false, syscall: "trash" });
+      seq = this.nextSeq();
+      const ts = this.now();
+      const trashId = `tr_${ts.toString(36)}_${seq.toString(36)}`;
+      this.writeDentryRev(branch.id, target.parentIno, target.name, seq, null, 1);
+      // Keep inode alive (deleted = 0) so restoreTrash is O(1) and GC respects it
+      this.sql.run(
+        `INSERT INTO trash_entries (id, branch_id, original_path, parent_ino, name, child_ino, deleted_at, deleted_by, restored_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        trashId,
+        branch.id,
+        norm,
+        target.parentIno,
+        target.name,
+        target.ino,
+        ts,
+        actor.agent,
+      );
+      const parentRow = this.readInodeAt(chain, target.parentIno)!;
+      this.writeInodeRev(branch.id, seq, {
+        ...parentRow,
+        mtime_ms: ts,
+        ctime_ms: ts,
+        version: parentRow.version + 1,
+      });
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "trash", norm, trashId);
+      return {
+        id: trashId,
+        originalPath: norm,
+        branch: branchName,
+        deletedAtMs: ts,
+        deletedBy: actor.agent,
+        size: target.inode.size,
+        type: fileTypeOf(target.inode.mode),
+      } satisfies TrashEntry;
+    });
+
+    this.emitWatch(seq, branchName, "DELETE", norm, actor);
+    if (this.searchIndex) {
+      void this.searchIndex.remove(this.workspaceId, branchName, norm).catch(() => {});
+    }
+    return entry;
+  }
+
+  /** List active (unrestored) entries in the branch's reversible trash. */
+  listTrash(opts?: { branch?: string; limit?: number; actor?: ActorContext }): TrashEntry[] {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    assertAccess(actor, "read", { branch: branchName, syscall: "listTrash" });
+    const branch = this.getBranch(branchName);
+    const chain = this.branchChain(branch);
+    const limit = Math.max(1, Math.min(opts?.limit ?? 100, 500));
+
+    const rows = this.sql.all<{
+      id: string;
+      original_path: string;
+      child_ino: number;
+      deleted_at: number;
+      deleted_by: string;
+    }>(
+      `SELECT id, original_path, child_ino, deleted_at, deleted_by
+       FROM trash_entries
+       WHERE branch_id = ? AND restored_at IS NULL
+       ORDER BY deleted_at DESC
+       LIMIT ?`,
+      branch.id,
+      limit,
+    );
+    return rows.map((r) => {
+      const node = this.readInodeAt(chain, r.child_ino);
+      return {
+        id: r.id,
+        originalPath: r.original_path,
+        branch: branchName,
+        deletedAtMs: r.deleted_at,
+        deletedBy: r.deleted_by,
+        size: node?.size ?? 0,
+        type: node ? fileTypeOf(node.mode) : "file",
+      };
+    });
+  }
+
+  /** Restore a previously trashed file or directory back to its original (or custom) path. */
+  restoreTrash(
+    trashId: string,
+    opts?: { restorePath?: string; actor?: ActorContext },
+  ): { restoredPath: string; branch: string; stat: Stat } {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const row = this.sql.first<{
+      id: string;
+      branch_id: number;
+      original_path: string;
+      child_ino: number;
+      restored_at: number | null;
+    }>("SELECT * FROM trash_entries WHERE id = ?", trashId);
+    if (!row || row.restored_at !== null) {
+      throw new PosixError("ENOENT", `trash entry '${trashId}' not found or already restored`, {
+        syscall: "restoreTrash",
+      });
+    }
+    const branch = this.getBranchById(row.branch_id);
+    const dstPath = normalizePath(opts?.restorePath ?? row.original_path);
+    assertAccess(actor, "write", { path: dstPath, branch: branch.name, syscall: "restoreTrash" });
+
+    let seq = 0;
+    const stat = this.sql.transaction(() => {
+      this.ensureParentsInTx(branch.id, dirname(dstPath), actor);
+      const chain = this.branchChain(this.getBranchById(branch.id));
+      const parent = this.resolveAt(chain, dirname(dstPath), { followLastSymlink: true, syscall: "restoreTrash" });
+      const name = basename(dstPath);
+      if (this.readDentryAt(chain, parent.ino, name) !== null) {
+        throw new PosixError("EEXIST", `cannot restore trash: '${dstPath}' already exists`, {
+          path: dstPath,
+          syscall: "restoreTrash",
+        });
+      }
+      const inode = this.readInodeAt(chain, row.child_ino);
+      if (!inode) {
+        throw new PosixError("ENOENT", `trashed inode ${row.child_ino} is no longer available`, {
+          path: dstPath,
+          syscall: "restoreTrash",
+        });
+      }
+      seq = this.nextSeq();
+      const ts = this.now();
+      this.writeDentryRev(branch.id, parent.ino, name, seq, row.child_ino, 0);
+      this.sql.run("UPDATE trash_entries SET restored_at = ? WHERE id = ?", ts, trashId);
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branch.name, "restore_trash", dstPath, trashId);
+      return this.toStat(inode);
+    });
+
+    this.emitWatch(seq, branch.name, "CREATE", dstPath, actor);
+    return { restoredPath: dstPath, branch: branch.name, stat };
+  }
+
+  /** Set a custom extended attribute on a file or directory (`setfattr`). */
+  setXattr(
+    rawPath: string,
+    name: string,
+    value: string,
+    opts?: { branch?: string; actor?: ActorContext },
+  ): { path: string; name: string; value: string } {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "setxattr" });
+    if (!name || name.length > 128) {
+      throw new PosixError("EINVAL", "extended attribute name must be 1..128 characters", {
+        path: norm,
+        syscall: "setxattr",
+      });
+    }
+
+    this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "setxattr" });
+      const seq = this.nextSeq();
+      this.sql.run(
+        "INSERT INTO xattrs (branch_id, ino, name, seq, value, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+        branch.id,
+        target.ino,
+        name,
+        seq,
+        value,
+      );
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "setxattr", norm, name);
+    });
+    return { path: norm, name, value };
+  }
+
+  /** Read a custom extended attribute (`getfattr`). */
+  getXattr(rawPath: string, name: string, opts?: ReadOptions): string | null {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "getxattr" });
+    const branch = this.getBranch(branchName);
+    const chain = this.branchChain(branch);
+    const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "getxattr" });
+
+    for (const s of chain) {
+      const row = this.sql.first<{ value: string | null; deleted: number }>(
+        "SELECT value, deleted FROM xattrs WHERE branch_id = ? AND ino = ? AND name = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+        s.branchId,
+        target.ino,
+        name,
+        s.maxSeq,
+      );
+      if (row) return row.deleted ? null : row.value;
+    }
+    return null;
+  }
+
+  /** List all live extended attributes on a file or directory (`listxattr`). */
+  listXattr(rawPath: string, opts?: ReadOptions): Record<string, string> {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall: "listxattr" });
+    const branch = this.getBranch(branchName);
+    const chain = this.branchChain(branch);
+    const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "listxattr" });
+
+    const seen = new Map<string, string | null>();
+    for (const s of chain) {
+      const rows = this.sql.all<{ name: string; value: string | null; deleted: number }>(
+        `SELECT x1.name, x1.value, x1.deleted FROM xattrs x1
+         INNER JOIN (
+           SELECT name, MAX(seq) AS max_seq
+           FROM xattrs
+           WHERE branch_id = ? AND ino = ? AND seq <= ?
+           GROUP BY name
+         ) x2 ON x1.name = x2.name AND x1.seq = x2.max_seq
+         WHERE x1.branch_id = ? AND x1.ino = ?`,
+        s.branchId,
+        target.ino,
+        s.maxSeq,
+        s.branchId,
+        target.ino,
+      );
+      for (const r of rows) {
+        if (!seen.has(r.name)) seen.set(r.name, r.deleted ? null : r.value);
+      }
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of seen.entries()) {
+      if (v !== null) out[k] = v;
+    }
+    return out;
+  }
+
+  /** Remove an extended attribute (`removexattr`). */
+  removeXattr(rawPath: string, name: string, opts?: { branch?: string; actor?: ActorContext }): void {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "removexattr" });
+
+    this.sql.transaction(() => {
+      const branch = this.getBranch(branchName);
+      const chain = this.branchChain(branch);
+      const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "removexattr" });
+      const seq = this.nextSeq();
+      this.sql.run(
+        "INSERT INTO xattrs (branch_id, ino, name, seq, value, deleted) VALUES (?, ?, ?, ?, NULL, 1)",
+        branch.id,
+        target.ino,
+        name,
+        seq,
+      );
+      this.bumpHeadSeq(branch.id, seq);
+      this.audit(actor, branchName, "removexattr", norm, name);
     });
   }
 }

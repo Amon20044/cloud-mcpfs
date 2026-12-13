@@ -3,16 +3,18 @@ import type { ActorContext, Dirent } from "./posix.ts";
 import type { SqlAdapter } from "./storage.ts";
 
 /**
- * Layer-by-Layer Parallel Search Engine (Linux VFS + Cloudflare D1 FTS5 + R2 CAS).
+ * Resource-Aware 4-Layer Parallel Search Engine (Linux VFS + Cloudflare D1 FTS5 + R2 CAS).
  *
- * Mirrors how a human engineer searches a Linux filesystem, accelerated with edge indexing:
+ * Mirrors how a human engineer searches a Linux filesystem, accelerated with edge indexing
+ * and guarded by explicit time, byte, and storage-request budgets:
  *   Layer 0 (L0:cwd)      — Current working directory / active path focus (DO SQLite)
  *   Layer 1 (L1:tree)     — Parallel POSIX path / filename / metadata walk (DO SQLite)
  *   Layer 2 (L2:d1-fts5)  — Full-text BM25 search via pluggable D1 FTS5 index (runs in parallel!)
- *   Layer 3 (L3:r2-deep)  — Bounded-concurrency parallel content deep scan of R2 CAS / unindexed files
+ *   Layer 3 (L3:r2-deep)  — Bounded-concurrency, budget-guarded deep scan of R2 CAS / unindexed files
  */
 
 export type SearchLayer = "L0:cwd" | "L1:tree" | "L2:d1-fts5" | "L3:r2-deep";
+export type SearchMode = "quick" | "balanced" | "deep" | "adaptive";
 
 export interface IndexedDocument {
   workspace: string;
@@ -52,18 +54,31 @@ export interface LayeredSearchHit {
   path: string;
   score: number;
   layer: SearchLayer;
+  version?: number;
   line?: number;
   snippet: string;
   size: number;
   mtimeMs: number;
 }
 
+export interface SearchUsage {
+  durationMs: number;
+  filesScanned: number;
+  bytesScanned: number;
+  storageRequests: number;
+}
+
 export interface LayeredSearchResult {
   query: string;
   cwd: string;
   branch: string;
+  mode: SearchMode;
   indexBackend: string;
   layersRun: SearchLayer[];
+  complete: boolean;
+  truncated: boolean;
+  budgetExceeded: "deadline" | "bytes" | "requests" | null;
+  usage: SearchUsage;
   timingsMs: {
     l0Cwd: number;
     l1Tree: number;
@@ -77,10 +92,27 @@ export interface LayeredSearchResult {
 export interface LayeredSearchOptions {
   branch?: string;
   cwd?: string;
+  pathPrefix?: string;
   glob?: string;
+  /** Structured file extension filters (e.g. [".ts", ".md"] or ["ts", "md"]). */
+  extensions?: string[];
+  /** Glob patterns to exclude (e.g. ["**\/node_modules\/**", "**\/*.min.js"]). */
+  exclude?: string[];
+  minSize?: number;
+  maxSize?: number;
+  /** Execution mode: quick (L0+L1), balanced (L0+L1+L2), deep (L0+L1+L2+L3), adaptive (default). */
+  mode?: SearchMode;
+  /** Optional explicit layer allowlist override. */
+  layers?: SearchLayer[];
   limit?: number;
   deepScan?: boolean;
   concurrency?: number;
+  /** Soft wall-clock deadline (ms) for bounded L3 scanning. */
+  deadlineMs?: number;
+  /** Maximum cumulative bytes to read during L3 deep scan. */
+  maxScanBytes?: number;
+  /** Maximum number of file reads during L3 deep scan. */
+  maxStorageRequests?: number;
   actor?: ActorContext;
 }
 
@@ -357,7 +389,7 @@ export async function parallelMap<T, R>(
   return results;
 }
 
-/* ==================== 4. 4-Layer Parallel Search Coordinator ==================== */
+/* ==================== 4. Resource-Aware 4-Layer Parallel Search Coordinator ==================== */
 
 export interface SearchableFs {
   readonly workspaceId: string;
@@ -367,6 +399,11 @@ export interface SearchableFs {
 
 const DEC = new TextDecoder("utf-8", { fatal: false });
 
+function normalizeExtensions(exts?: string[]): string[] | null {
+  if (!exts || exts.length === 0) return null;
+  return exts.map((e) => (e.startsWith(".") ? e.toLowerCase() : `.${e.toLowerCase()}`));
+}
+
 export async function executeLayeredSearch(
   fs: SearchableFs,
   query: string,
@@ -375,13 +412,43 @@ export async function executeLayeredSearch(
   const tTotal = performance.now();
   const branch = opts.branch ?? opts.defaultBranch;
   const cwd = normalizePath(opts.cwd ?? "/");
+  const rootPrefix = normalizePath(opts.pathPrefix ?? "/");
   const limit = Math.max(1, Math.min(opts.limit ?? 12, 100));
   const concurrency = Math.max(1, opts.concurrency ?? opts.defaultConcurrency);
+  const mode: SearchMode = opts.mode ?? (opts.deepScan ? "deep" : "adaptive");
+  const explicitLayers = opts.layers ? new Set(opts.layers) : null;
+
+  const allowLayer = (layer: SearchLayer): boolean => {
+    if (explicitLayers) return explicitLayers.has(layer);
+    if (mode === "quick") return layer === "L0:cwd" || layer === "L1:tree";
+    if (mode === "balanced") return layer !== "L3:r2-deep";
+    return true; // deep or adaptive
+  };
+
   const terms = extractSearchTerms(query);
   const globRe = opts.glob ? globToRegExp(opts.glob) : null;
-  const layersRun: SearchLayer[] = [];
+  const exts = normalizeExtensions(opts.extensions);
+  const excludeRes = (opts.exclude ?? []).map((p) => globToRegExp(p));
+  const minSize = opts.minSize;
+  const maxSize = opts.maxSize;
+  const deadlineMs = opts.deadlineMs;
+  const maxScanBytes = opts.maxScanBytes ?? 16 * 1024 * 1024;
+  const maxStorageRequests = opts.maxStorageRequests ?? 200;
 
+  const matchesFilters = (f: Dirent): boolean => {
+    if (rootPrefix !== "/" && f.path !== rootPrefix && !f.path.startsWith(`${rootPrefix}/`)) return false;
+    if (exts && !exts.some((ext) => f.path.toLowerCase().endsWith(ext))) return false;
+    if (excludeRes.some((re) => re.test(f.path))) return false;
+    if (minSize !== undefined && f.size < minSize) return false;
+    if (maxSize !== undefined && f.size > maxSize) return false;
+    return true;
+  };
+
+  const layersRun: SearchLayer[] = [];
   const timingsMs = { l0Cwd: 0, l1Tree: 0, l2Index: 0, l3DeepR2: 0, total: 0 };
+  const usage: SearchUsage = { durationMs: 0, filesScanned: 0, bytesScanned: 0, storageRequests: 0 };
+  let budgetExceeded: "deadline" | "bytes" | "requests" | null = null;
+  let complete = true;
   const hitMap = new Map<string, LayeredSearchHit>();
 
   const recordHit = (hit: LayeredSearchHit) => {
@@ -391,11 +458,11 @@ export async function executeLayeredSearch(
 
   // Run L0 (cwd focus), L1 (tree/path metadata), and L2 (D1/SQLite FTS5) IN PARALLEL!
   const l0Task = (async () => {
-    if (cwd === "/") return [] as Dirent[];
+    if (cwd === "/" || !allowLayer("L0:cwd")) return [] as Dirent[];
     const t0 = performance.now();
     layersRun.push("L0:cwd");
     try {
-      const localFiles = fs.find(cwd, { branch, type: "file", pattern: opts.glob, actor: opts.actor });
+      const localFiles = fs.find(cwd, { branch, type: "file", pattern: opts.glob, actor: opts.actor }).filter(matchesFilters);
       timingsMs.l0Cwd = Number((performance.now() - t0).toFixed(2));
       return localFiles;
     } catch {
@@ -406,24 +473,28 @@ export async function executeLayeredSearch(
 
   const l1Task = (async () => {
     const t0 = performance.now();
-    layersRun.push("L1:tree");
-    const allFiles = fs.find("/", { branch, type: "file", pattern: opts.glob, actor: opts.actor });
-    for (const f of allFiles) {
-      const lowerPath = f.path.toLowerCase();
-      let pathScore = 0;
-      for (const term of terms) {
-        if (lowerPath.includes(term)) pathScore += f.name.toLowerCase().includes(term) ? 5.0 : 2.5;
-      }
-      if (pathScore > 0) {
-        const inCwd = cwd !== "/" && (f.path === cwd || f.path.startsWith(`${cwd}/`));
-        recordHit({
-          path: f.path,
-          score: pathScore + (inCwd ? 3.0 : 0),
-          layer: inCwd ? "L0:cwd" : "L1:tree",
-          snippet: `Path match: ${f.path} (${f.size} B)`,
-          size: f.size,
-          mtimeMs: f.mtimeMs,
-        });
+    if (allowLayer("L1:tree")) layersRun.push("L1:tree");
+    const rawFiles = fs.find(rootPrefix, { branch, type: "file", pattern: opts.glob, actor: opts.actor });
+    const allFiles = rawFiles.filter(matchesFilters);
+    if (allowLayer("L1:tree")) {
+      for (const f of allFiles) {
+        const lowerPath = f.path.toLowerCase();
+        let pathScore = 0;
+        for (const term of terms) {
+          if (lowerPath.includes(term)) pathScore += f.name.toLowerCase().includes(term) ? 5.0 : 2.5;
+        }
+        if (pathScore > 0) {
+          const inCwd = cwd !== "/" && (f.path === cwd || f.path.startsWith(`${cwd}/`));
+          recordHit({
+            path: f.path,
+            score: pathScore + (inCwd ? 3.0 : 0),
+            layer: inCwd ? "L0:cwd" : "L1:tree",
+            version: f.version,
+            snippet: `Path match: ${f.path} (${f.size} B)`,
+            size: f.size,
+            mtimeMs: f.mtimeMs,
+          });
+        }
       }
     }
     timingsMs.l1Tree = Number((performance.now() - t0).toFixed(2));
@@ -431,7 +502,7 @@ export async function executeLayeredSearch(
   })();
 
   const l2Task = (async () => {
-    if (!opts.searchIndex) return [] as IndexHit[];
+    if (!opts.searchIndex || !allowLayer("L2:d1-fts5")) return [] as IndexHit[];
     const t0 = performance.now();
     layersRun.push("L2:d1-fts5");
     try {
@@ -439,6 +510,7 @@ export async function executeLayeredSearch(
         workspace: fs.workspaceId,
         branch,
         query,
+        pathPrefix: rootPrefix !== "/" ? rootPrefix : undefined,
         limit: limit * 2,
       });
       timingsMs.l2Index = Number((performance.now() - t0).toFixed(2));
@@ -454,38 +526,70 @@ export async function executeLayeredSearch(
 
   for (const h of idxHits) {
     if (globRe && !globRe.test(h.path)) continue;
+    // Authoritative VFS guard: never expose deleted, unauthorized, or filtered-out files from a stale index
     const meta = byPath.get(h.path);
-    if (!meta) continue; // Guard against stale index entry on deleted/other branch file
+    if (!meta) continue;
     const inCwd = cwd !== "/" && (h.path === cwd || h.path.startsWith(`${cwd}/`));
     recordHit({
       path: h.path,
       score: h.score + (inCwd ? 4.0 : 0),
       layer: "L2:d1-fts5",
+      version: meta.version,
       snippet: h.snippet,
       size: meta.size,
       mtimeMs: meta.mtimeMs,
     });
   }
 
-  // Layer 3: Bounded parallel content deep-scan (inline SQLite + R2 CAS) when no FTS index OR deepScan requested OR hits sparse
-  const needDeep = Boolean(opts.deepScan || !opts.searchIndex || hitMap.size < Math.min(limit, 5));
-  if (needDeep && terms.length > 0) {
+  // Layer 3: Resource-bounded parallel content deep-scan (inline SQLite + R2 CAS)
+  const shouldRunDeep =
+    allowLayer("L3:r2-deep") &&
+    terms.length > 0 &&
+    (mode === "deep" || Boolean(opts.deepScan) || !opts.searchIndex || hitMap.size < Math.min(limit, 5));
+
+  if (shouldRunDeep) {
     const t0 = performance.now();
     layersRun.push("L3:r2-deep");
-    // Prioritize L0 cwd files first, then remaining files, skipping already strong L2 FTS hits unless deepScan forced
     const ordered: Dirent[] = [];
     const seen = new Set<string>();
     for (const f of [...cwdFiles, ...allFiles]) {
       if (seen.has(f.path)) continue;
       seen.add(f.path);
-      if (!opts.deepScan && hitMap.get(f.path)?.layer === "L2:d1-fts5") continue;
+      if (mode !== "deep" && !opts.deepScan && hitMap.get(f.path)?.layer === "L2:d1-fts5") continue;
       ordered.push(f);
     }
-    const candidates = ordered.slice(0, 200);
+
+    let stopped = false;
+    const candidates = ordered.slice(0, maxStorageRequests);
+    if (ordered.length > maxStorageRequests) {
+      budgetExceeded = "requests";
+      complete = false;
+    }
 
     await parallelMap(candidates, concurrency, async (f) => {
+      if (stopped) return;
+      if (deadlineMs !== undefined && performance.now() - tTotal >= deadlineMs) {
+        stopped = true;
+        budgetExceeded = "deadline";
+        complete = false;
+        return;
+      }
+      if (usage.bytesScanned >= maxScanBytes) {
+        stopped = true;
+        budgetExceeded = "bytes";
+        complete = false;
+        return;
+      }
       try {
+        usage.storageRequests++;
         const bytes = await fs.readFile(f.path, { branch, actor: opts.actor });
+        usage.filesScanned++;
+        usage.bytesScanned += bytes.byteLength;
+        if (usage.bytesScanned > maxScanBytes) {
+          stopped = true;
+          budgetExceeded = "bytes";
+          complete = false;
+        }
         const probe = bytes.subarray(0, Math.min(bytes.byteLength, 4096));
         if (probe.includes(0)) return; // binary file
         const text = DEC.decode(bytes);
@@ -507,6 +611,7 @@ export async function executeLayeredSearch(
             path: f.path,
             score: score + (inCwd ? 3.5 : 0),
             layer: inCwd && f.size <= 16384 ? "L0:cwd" : "L3:r2-deep",
+            version: f.version,
             line: ex.line,
             snippet: ex.snippet,
             size: f.size,
@@ -518,19 +623,29 @@ export async function executeLayeredSearch(
       }
     });
     timingsMs.l3DeepR2 = Number((performance.now() - t0).toFixed(2));
+  } else if (mode === "quick" || (mode === "balanced" && !opts.searchIndex)) {
+    // Quick mode intentionally skips content scan; note that content wasn't exhaustively scanned
+    complete = true;
   }
 
-  const hits = [...hitMap.values()]
-    .sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs)
-    .slice(0, limit);
+  const allHits = [...hitMap.values()].sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
+  const truncated = allHits.length > limit || !complete;
+  const hits = allHits.slice(0, limit);
 
   timingsMs.total = Number((performance.now() - tTotal).toFixed(2));
+  usage.durationMs = timingsMs.total;
+
   return {
     query,
     cwd,
     branch,
+    mode,
     indexBackend: opts.searchIndex?.name ?? "vfs-parallel-scan",
     layersRun,
+    complete,
+    truncated,
+    budgetExceeded,
+    usage,
     timingsMs,
     hits,
   };

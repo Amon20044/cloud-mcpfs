@@ -7,5 +7,7 @@ export * from "./storage.ts";
 export * from "./auth.ts";
 export * from "./search.ts";
 export * from "./memory.ts";
+export * from "./session.ts";
+export * from "./extensions.ts";
 export * from "./vfs.ts";
 export * from "./mcp.ts";

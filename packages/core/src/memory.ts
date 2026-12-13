@@ -134,9 +134,68 @@ export class AgentMemory {
     });
   }
 
-  /** Remove an outdated memory entry safely. */
-  forget(path: string, opts?: { branch?: string; actor?: ActorContext }): void {
-    this.vfs.rm(path, { branch: opts?.branch ?? this.defaultBranch, force: true, actor: opts?.actor });
+  /** Remove an outdated memory entry safely (reversible via trash by default). */
+  forget(path: string, opts?: { branch?: string; permanent?: boolean; actor?: ActorContext }): void {
+    const branch = opts?.branch ?? this.defaultBranch;
+    if (opts?.permanent) {
+      this.vfs.rm(path, { branch, force: true, actor: opts?.actor });
+    } else {
+      this.vfs.trash(path, { branch, actor: opts?.actor });
+    }
+  }
+
+  /** List stored memory files in one tier or across all configured memory tiers. */
+  list(opts?: { tier?: MemoryTier; branch?: string; actor?: ActorContext }): { path: string; size: number; mtimeMs: number; version: number }[] {
+    const root = opts?.tier ? this.tierDir(opts.tier) : this.layout.rootDir;
+    try {
+      return this.vfs
+        .find(root, { branch: opts?.branch ?? this.defaultBranch, type: "file", actor: opts?.actor })
+        .map((e) => ({ path: e.path, size: e.size, mtimeMs: e.mtimeMs, version: e.version }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Update an existing memory entry with optimistic concurrency verification. */
+  async update(
+    path: string,
+    content: string,
+    opts?: { branch?: string; expectedVersion?: number; idempotencyKey?: string; actor?: ActorContext },
+  ): Promise<{ path: string; version: number }> {
+    const stat = await this.vfs.writeFile(path, content, {
+      branch: opts?.branch ?? this.defaultBranch,
+      expectedVersion: opts?.expectedVersion,
+      idempotencyKey: opts?.idempotencyKey,
+      actor: opts?.actor,
+    });
+    return { path, version: stat.version };
+  }
+
+  /** Supersede an outdated memory with a newer verified record, preserving provenance via xattrs. */
+  async supersede(
+    oldPath: string,
+    replacement: RememberInput,
+  ): Promise<{ oldPath: string; newPath: string; version: number; tier: MemoryTier }> {
+    const branch = replacement.branch ?? this.defaultBranch;
+    const created = await this.remember({ ...replacement, branch });
+    this.vfs.setXattr(oldPath, "memory.superseded_by", created.path, { branch, actor: replacement.actor });
+    this.vfs.setXattr(created.path, "memory.supersedes", oldPath, { branch, actor: replacement.actor });
+    return { oldPath, newPath: created.path, version: created.version, tier: created.tier };
+  }
+
+  /** Export all memory entries (with content & xattr provenance) for portable backups or migrations. */
+  async exportAll(opts?: { tier?: MemoryTier; branch?: string; actor?: ActorContext }): Promise<
+    { path: string; version: number; mtimeMs: number; content: string; attributes: Record<string, string> }[]
+  > {
+    const branch = opts?.branch ?? this.defaultBranch;
+    const files = this.list({ tier: opts?.tier, branch, actor: opts?.actor });
+    const out: { path: string; version: number; mtimeMs: number; content: string; attributes: Record<string, string> }[] = [];
+    for (const f of files) {
+      const content = await this.vfs.readText(f.path, { branch, actor: opts?.actor });
+      const attributes = this.vfs.listXattr(f.path, { branch, actor: opts?.actor });
+      out.push({ path: f.path, version: f.version, mtimeMs: f.mtimeMs, content, attributes });
+    }
+    return out;
   }
 
   /** Start an isolated agent reasoning session via O(1) CoW fork. */

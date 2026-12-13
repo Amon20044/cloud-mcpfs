@@ -4,8 +4,8 @@ import type { LinuxVfsEngine } from "./vfs.ts";
 
 /**
  * Spec-compliant Streamable HTTP MCP Server (JSON-RPC 2.0, protocol 2025-03-26).
- * Single source of truth for all 36 Linux POSIX, line-editing, parallel search,
- * Git-style branching/snapshot, and Agent Long-Term Memory tools.
+ * Single canonical operation registry powering MCP, OpenAI, Anthropic, Vercel AI SDK,
+ * and LangChain adapters with zero duplication.
  */
 
 export interface JsonRpcRequest {
@@ -176,7 +176,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_write",
     category: "write",
-    description: "Write UTF-8 text to a file (inline SQLite <=16KiB, FastCDC R2 CAS >16KiB) with optional optimistic version check.",
+    description: "Write UTF-8 text to a file (inline SQLite <=16KiB, FastCDC R2 CAS >16KiB) with optional optimistic version check and idempotencyKey.",
     inputSchema: {
       type: "object",
       properties: {
@@ -184,6 +184,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         content: { type: "string" },
         createParents: { type: "boolean" },
         expectedVersion: { type: "number" },
+        idempotencyKey: { type: "string" },
         mode: { type: "number" },
         branch: { type: "string" },
       },
@@ -233,7 +234,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_edit",
     category: "write",
-    description: "Atomically replace target text inside a file with optimistic version verification.",
+    description: "Atomically replace target text inside a file with optimistic version verification and optional idempotencyKey.",
     inputSchema: {
       type: "object",
       properties: {
@@ -241,6 +242,8 @@ export const MCP_TOOLS: McpToolDef[] = [
         oldString: { type: "string" },
         newString: { type: "string" },
         replaceAll: { type: "boolean" },
+        expectedVersion: { type: "number" },
+        idempotencyKey: { type: "string" },
         branch: { type: "string" },
       },
       required: ["path", "oldString", "newString"],
@@ -258,6 +261,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         endLine: { type: "number" },
         replacement: { type: "string" },
         expectedVersion: { type: "number" },
+        idempotencyKey: { type: "string" },
         branch: { type: "string" },
       },
       required: ["path", "startLine", "endLine", "replacement"],
@@ -391,20 +395,180 @@ export const MCP_TOOLS: McpToolDef[] = [
       required: ["path", "mode"],
     },
   },
+  {
+    name: "fs_prepend",
+    category: "write",
+    description: "Prepend UTF-8 text to the start of a file (creating it if missing).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        content: { type: "string" },
+        expectedVersion: { type: "number" },
+        idempotencyKey: { type: "string" },
+        branch: { type: "string" },
+      },
+      required: ["path", "content"],
+    },
+  },
+  {
+    name: "fs_move_lines",
+    category: "write",
+    description: "Move 1-indexed lines [startLine..endLine] from srcPath into dstPath (same file or cross-file).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        srcPath: { type: "string" },
+        dstPath: { type: "string" },
+        startLine: { type: "number" },
+        endLine: { type: "number" },
+        insertMode: { type: "string", enum: ["overwrite", "append", "insert"] },
+        insertAfterLine: { type: "number" },
+        idempotencyKey: { type: "string" },
+        branch: { type: "string" },
+      },
+      required: ["srcPath", "dstPath", "startLine", "endLine"],
+    },
+  },
+  {
+    name: "fs_preview_patch",
+    category: "read",
+    description: "Verify and preview applying a unified diff patch (@@ -a,b +c,d @@) without modifying the file.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, patch: { type: "string" }, branch: { type: "string" } },
+      required: ["path", "patch"],
+    },
+  },
+  {
+    name: "fs_apply_patch",
+    category: "write",
+    description: "Atomically verify and apply a unified diff patch with expectedVersion conflict detection and optional idempotencyKey.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        patch: { type: "string" },
+        expectedVersion: { type: "number" },
+        idempotencyKey: { type: "string" },
+        branch: { type: "string" },
+      },
+      required: ["path", "patch"],
+    },
+  },
+  {
+    name: "fs_checksum",
+    category: "read",
+    description: "Compute SHA-256 content integrity digest for a file, optionally verifying against expectedSha256.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, expectedSha256: { type: "string" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_list_versions",
+    category: "read",
+    description: "List historical versions of a file recorded in immutable MVCC inode history.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, limit: { type: "number" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_restore_version",
+    category: "write",
+    description: "Restore a historical version of a file as a new forward revision without losing history.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        version: { type: "number" },
+        expectedVersion: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["path", "version"],
+    },
+  },
+  {
+    name: "fs_trash",
+    category: "write",
+    description: "Reversibly delete a file or directory to trash so it can be restored later.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_list_trash",
+    category: "read",
+    description: "List recoverable items currently in the branch trash.",
+    inputSchema: {
+      type: "object",
+      properties: { limit: { type: "number" }, branch: { type: "string" } },
+    },
+  },
+  {
+    name: "fs_restore_trash",
+    category: "write",
+    description: "Restore a previously trashed file or directory back to its original or custom path.",
+    inputSchema: {
+      type: "object",
+      properties: { trashId: { type: "string" }, restorePath: { type: "string" } },
+      required: ["trashId"],
+    },
+  },
+  {
+    name: "fs_setfattr",
+    category: "write",
+    description: "Set or remove a custom POSIX extended attribute on a file or directory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        name: { type: "string" },
+        value: { type: "string", description: "Attribute value (omit or set remove=true to delete)" },
+        remove: { type: "boolean" },
+        branch: { type: "string" },
+      },
+      required: ["path", "name"],
+    },
+  },
+  {
+    name: "fs_getfattr",
+    category: "read",
+    description: "Read one extended attribute or list all extended attributes on a file or directory.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, name: { type: "string" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
 
   // ---------- Layer-by-Layer Parallel Search & Occurrences ----------
   {
     name: "fs_search",
     category: "search",
-    description: "4-layer parallel search (L0:cwd + L1:tree + L2:D1 FTS5 BM25 + L3:parallel R2 deep scan) ranked by proximity and relevance.",
+    description: "Resource-aware 4-layer parallel search (L0:cwd + L1:tree + L2:D1 FTS5 + L3:bounded R2 deep scan) with mode, structured filters, and usage telemetry.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string" },
         cwd: { type: "string", description: "Current working directory for L0 proximity boost" },
+        pathPrefix: { type: "string" },
+        mode: { type: "string", enum: ["quick", "balanced", "deep", "adaptive"] },
         glob: { type: "string" },
+        extensions: { type: "array", items: { type: "string" } },
+        exclude: { type: "array", items: { type: "string" } },
+        minSize: { type: "number" },
+        maxSize: { type: "number" },
         limit: { type: "number" },
         deepScan: { type: "boolean" },
+        deadlineMs: { type: "number" },
+        maxScanBytes: { type: "number" },
+        maxStorageRequests: { type: "number" },
         branch: { type: "string" },
       },
       required: ["query"],
@@ -572,6 +736,37 @@ export const MCP_TOOLS: McpToolDef[] = [
       required: ["name"],
     },
   },
+  {
+    name: "memory_list",
+    category: "memory",
+    description: "List stored agent memory files across all tiers or a single tier.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tier: { type: "string", enum: ["episodic", "semantic", "procedural", "working"] },
+        branch: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "memory_supersede",
+    category: "memory",
+    description: "Supersede an outdated memory file with a newer record while recording provenance xattrs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        oldPath: { type: "string" },
+        tier: { type: "string", enum: ["episodic", "semantic", "procedural", "working"] },
+        key: { type: "string" },
+        content: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        source: { type: "string" },
+        confidence: { type: "number" },
+        branch: { type: "string" },
+      },
+      required: ["oldPath", "tier", "key", "content"],
+    },
+  },
 
   // ---------- Telemetry & Audit ----------
   {
@@ -737,11 +932,18 @@ export async function dispatchMcpTool(
         branch,
         createParents: Boolean(a.createParents ?? true),
         expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
+        idempotencyKey: typeof a.idempotencyKey === "string" ? a.idempotencyKey : undefined,
         mode: typeof a.mode === "number" ? a.mode : undefined,
         actor,
       });
     case "fs_edit":
-      return vfs.editFile(String(a.path), String(a.oldString), String(a.newString), { branch, replaceAll: Boolean(a.replaceAll), actor });
+      return vfs.editFile(String(a.path), String(a.oldString), String(a.newString), {
+        branch,
+        replaceAll: Boolean(a.replaceAll),
+        expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
+        idempotencyKey: typeof a.idempotencyKey === "string" ? a.idempotencyKey : undefined,
+        actor,
+      });
     case "fs_edit_lines":
       return vfs.editLines(String(a.path), {
         branch,
@@ -749,6 +951,7 @@ export async function dispatchMcpTool(
         endLine: Number(a.endLine),
         replacement: String(a.replacement ?? ""),
         expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
+        idempotencyKey: typeof a.idempotencyKey === "string" ? a.idempotencyKey : undefined,
         actor,
       });
     case "fs_insert_lines":
@@ -808,13 +1011,83 @@ export async function dispatchMcpTool(
         : vfs.symlink(String(a.target), String(a.path), { branch, actor });
     case "fs_chmod":
       return vfs.chmod(String(a.path), Number(a.mode), { branch, actor });
+    case "fs_prepend":
+      return vfs.prepend(String(a.path), String(a.content ?? ""), {
+        branch,
+        expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
+        idempotencyKey: typeof a.idempotencyKey === "string" ? a.idempotencyKey : undefined,
+        actor,
+      });
+    case "fs_move_lines":
+      return vfs.moveLines(String(a.srcPath), String(a.dstPath), {
+        branch,
+        startLine: Number(a.startLine),
+        endLine: Number(a.endLine),
+        insertMode: (a.insertMode as "overwrite" | "append" | "insert" | undefined) ?? "append",
+        insertAfterLine: typeof a.insertAfterLine === "number" ? a.insertAfterLine : undefined,
+        idempotencyKey: typeof a.idempotencyKey === "string" ? a.idempotencyKey : undefined,
+        actor,
+      });
+    case "fs_preview_patch":
+      return vfs.previewPatch(String(a.path), String(a.patch ?? ""), { branch, actor });
+    case "fs_apply_patch":
+      return vfs.applyPatch(String(a.path), String(a.patch ?? ""), {
+        branch,
+        expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
+        idempotencyKey: typeof a.idempotencyKey === "string" ? a.idempotencyKey : undefined,
+        actor,
+      });
+    case "fs_checksum":
+      return typeof a.expectedSha256 === "string"
+        ? vfs.verifyChecksum(String(a.path), a.expectedSha256, { branch, actor })
+        : vfs.checksum(String(a.path), { branch, actor });
+    case "fs_list_versions":
+      return vfs.listVersions(String(a.path), {
+        branch,
+        limit: typeof a.limit === "number" ? a.limit : undefined,
+        actor,
+      });
+    case "fs_restore_version":
+      return vfs.restoreVersion(String(a.path), Number(a.version), {
+        branch,
+        expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
+        actor,
+      });
+    case "fs_trash":
+      return vfs.trash(String(a.path), { branch, actor });
+    case "fs_list_trash":
+      return vfs.listTrash({ branch, limit: typeof a.limit === "number" ? a.limit : undefined, actor });
+    case "fs_restore_trash":
+      return vfs.restoreTrash(String(a.trashId), {
+        restorePath: typeof a.restorePath === "string" ? a.restorePath : undefined,
+        actor,
+      });
+    case "fs_setfattr":
+      if (a.remove || a.value === undefined) {
+        vfs.removeXattr(String(a.path), String(a.name), { branch, actor });
+        return { ok: true, removed: String(a.name) };
+      }
+      return vfs.setXattr(String(a.path), String(a.name), String(a.value), { branch, actor });
+    case "fs_getfattr":
+      return typeof a.name === "string"
+        ? { path: String(a.path), name: a.name, value: vfs.getXattr(String(a.path), a.name, { branch, actor }) }
+        : { path: String(a.path), attributes: vfs.listXattr(String(a.path), { branch, actor }) };
     case "fs_search":
       return vfs.search(String(a.query), {
         branch,
         cwd: typeof a.cwd === "string" ? a.cwd : "/",
+        pathPrefix: typeof a.pathPrefix === "string" ? a.pathPrefix : undefined,
+        mode: a.mode as "quick" | "balanced" | "deep" | "adaptive" | undefined,
         glob: typeof a.glob === "string" ? a.glob : undefined,
+        extensions: Array.isArray(a.extensions) ? (a.extensions as string[]) : undefined,
+        exclude: Array.isArray(a.exclude) ? (a.exclude as string[]) : undefined,
+        minSize: typeof a.minSize === "number" ? a.minSize : undefined,
+        maxSize: typeof a.maxSize === "number" ? a.maxSize : undefined,
         limit: typeof a.limit === "number" ? a.limit : undefined,
         deepScan: Boolean(a.deepScan),
+        deadlineMs: typeof a.deadlineMs === "number" ? a.deadlineMs : undefined,
+        maxScanBytes: typeof a.maxScanBytes === "number" ? a.maxScanBytes : undefined,
+        maxStorageRequests: typeof a.maxStorageRequests === "number" ? a.maxStorageRequests : undefined,
         actor,
       });
     case "fs_search_occurrences":
@@ -902,6 +1175,23 @@ export async function dispatchMcpTool(
       });
     case "memory_rollback":
       return mem.rollback(String(a.name), { actor });
+    case "memory_list":
+      return mem.list({
+        tier: a.tier as MemoryTier | undefined,
+        branch,
+        actor,
+      });
+    case "memory_supersede":
+      return mem.supersede(String(a.oldPath), {
+        tier: (a.tier as MemoryTier) ?? "semantic",
+        key: String(a.key),
+        content: String(a.content),
+        tags: Array.isArray(a.tags) ? (a.tags as string[]) : undefined,
+        source: typeof a.source === "string" ? a.source : undefined,
+        confidence: typeof a.confidence === "number" ? a.confidence : undefined,
+        branch,
+        actor,
+      });
     case "fs_statfs":
       return vfs.statfs(branch);
     case "fs_audit":
