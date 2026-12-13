@@ -1,7 +1,7 @@
 {
   "suite": "cloud",
   "generatedAt": "2026-12-13T19:00:47.442Z",
-  "workerUrl": "https://mcpfs-edge.arisyn-studios.workers.dev",
+  "workerUrl": "https://<self-hosted-worker>.workers.dev",
   "bucket": "mcpfs",
   "comparisons": [
     {
