@@ -1,4 +1,8 @@
-# Cloud MCPFS (`mcpfs`)
+# Cloud MCPFS (`cloud-mcpfs`)
+
+[![CI](https://github.com/Amon20044/cloud-mcpfs/actions/workflows/ci.yml/badge.svg)](https://github.com/Amon20044/cloud-mcpfs/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![MCP 2025-03-26](https://img.shields.io/badge/MCP-2025--03--26-2563eb.svg)](https://modelcontextprotocol.io)
 
 **Linux/POSIX-modeled, forkable, content-addressed distributed filesystem and persistent memory engine for AI agents on Cloudflare Workers, SQLite Durable Objects, D1 (FTS5), and R2 / S3.**
 

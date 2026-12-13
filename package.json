@@ -1,7 +1,31 @@
 {
-  "name": "mcpfs",
+  "name": "cloud-mcpfs",
   "private": true,
   "type": "module",
+  "description": "Linux/POSIX-modeled, forkable, content-addressed distributed filesystem and long-term memory engine for AI agents on Cloudflare Workers, SQLite Durable Objects, D1, and R2/S3",
+  "license": "MIT",
+  "author": "Amon Sharma <https://heyamon.com>",
+  "homepage": "https://github.com/Amon20044/cloud-mcpfs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Amon20044/cloud-mcpfs.git"
+  },
+  "bugs": "https://github.com/Amon20044/cloud-mcpfs/issues",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "filesystem",
+    "linux",
+    "posix",
+    "cloudflare-r2",
+    "durable-objects",
+    "cloudflare-d1",
+    "ai-agents",
+    "agent-memory",
+    "fastcdc",
+    "copy-on-write",
+    "fuse"
+  ],
   "packageManager": "pnpm@11.21.0",
   "engines": {
     "node": ">=22"
