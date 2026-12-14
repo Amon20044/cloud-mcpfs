@@ -93,3 +93,39 @@ Runs entirely on this machine (Apple M5, Node v24.22.2, built-in SQLite in WAL m
 - About 1.1 KB per 512 B file at 1M entries (inode and dentry revisions plus indexes). The 10M row seeds metadata only, so its bytes per entry exclude content.
 - The overwrite database-growth counter reads 0 bytes, which is not trustworthy for append-only versioning (it likely reads file size before SQLite extends the file). Write-amplification claims are withheld until that measurement is fixed.
 - Caveats: warm cache, single writer, one machine. Totals will differ on other hardware and on workloads with deep directories or many versions per file.
+## Node SQLite statement-cache comparison (2026-12-14)
+
+Three sequential before/after trials compare unchanged main `2b8934c` with
+`NodeSqliteAdapter`'s default 512-statement LRU on an Apple M1 Pro (10 cores,
+16 GiB RAM), macOS 27.2.0, Node 24.22.0. This is local SQLite/MemoryBlobStore
+work, not an edge or Linux-host measurement. Commands:
+
+```bash
+pnpm bench:local
+pnpm bench:scale --sizes=10000 --bulk=100000 --content=512
+```
+
+Each cell below is the median of three per-run p50 values, in milliseconds.
+The scale run creates 10,000 real 512-byte files and separately seeds 100,000
+metadata entries; larger scales were not rerun.
+
+| Operation | Before | Cached | Before / cached |
+| --- | ---: | ---: | ---: |
+| local: stat (6-level deep path) | 0.185 | 0.043 | 4.30x |
+| local: readdir (1000 entries) | 20.700 | 7.287 | 2.84x |
+| local: write 4 KiB (SQLite inline) | 0.220 | 0.085 | 2.59x |
+| local: write 4 MiB (FastCDC CAS) | 7.217 | 8.397 | 0.86x |
+| scale: stat (10000 entries) | 0.123 | 0.038 | 3.24x |
+| scale: overwrite existing file (10000 entries) | 0.381 | 0.170 | 2.24x |
+| scale: readdir (1000 entries) | 30.160 | 12.721 | 2.37x |
+
+All operation p50/p95 values, sample counts, timestamps and environment details
+are in [statement-cache.json](benchmarks/results/statement-cache.json). Metadata
+operations improve consistently here. Large CAS writes remain dominated by
+content work and show substantial run-to-run variation: 4 MiB write p50s are
+7.192–8.142 ms before and 6.535–9.851 ms after (a slower cached median). These
+results do not establish a universal speedup or a Cloudflare improvement.
+
+The cache is keyed by SQL text, rebinds parameters on every operation, and is
+cleared by `exec()` and `close()`. It changes no Durable Object adapter code:
+`storage.sql.exec` exposes no prepared-statement handle for this local cache.

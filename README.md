@@ -228,3 +228,20 @@ Explore Cloud-MCPFS on [Glama](https://glama.ai/mcp/servers/Amon20044/cloud-mcpf
 ## License
 
 MIT © 2026 Amon Sharma
+
+### Local SQLite statement cache
+
+`NodeSqliteAdapter` caches up to 512 prepared statements per adapter using LRU
+eviction. Configure the bound in its optional second constructor argument:
+
+```ts
+const sql = new NodeSqliteAdapter(db, { maxCachedStatements: 128 });
+// Set maxCachedStatements to 0 to disable caching.
+// Use all/first/run as usual; parameters are rebound for every call.
+sql.close(); // clears cached statements and calls db.close() when supported
+```
+
+`exec()` invalidates the cache before executing SQL, including schema changes.
+Call `sql.close()` when finished (rather than closing the supplied handle
+directly) to release cache references. All adapter operations reject use after
+close. See [BENCHMARKS.md](BENCHMARKS.md) for the scoped local comparison.
