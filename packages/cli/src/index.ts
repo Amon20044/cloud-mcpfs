@@ -4,6 +4,13 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { McpfsClient } from "@mcpfs/sdk";
 import { createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
+import {
+  createMcpHttpHandler,
+  DEFAULT_BATCH_CONCURRENCY,
+  DEFAULT_MAX_BATCH,
+  DEFAULT_MAX_BODY_BYTES,
+  positiveIntEnv,
+} from "./http.ts";
 
 function usage(): void {
   console.log(`Cloud MCPFS CLI — Self-Hosted Linux VFS & AI Agent Drive (SQLite + R2/S3)
@@ -17,6 +24,10 @@ Remote/HTTP Client Env:
   MCPFS_WORKSPACE Workspace name (default: default)
   MCPFS_BRANCH    Branch name (default: main)
   MCPFS_API_KEY   Optional Bearer token
+
+Server Limits (serve):
+  MCPFS_MAX_BODY_BYTES  Largest /mcp request body (default: 16777216); larger bodies get 413
+  MCPFS_MAX_BATCH       Most calls in one JSON-RPC batch (default: 100)
 
 Commands:
   ls [path]                     List directory entries (ls -l style)
@@ -83,34 +94,21 @@ async function main(): Promise<void> {
     const apiKey = process.env.MCPFS_API_KEY;
     const drive = createSelfHostedMcpfs();
 
-    const server = createServer(async (req, res) => {
-      const url = new URL(req.url ?? "/", `http://${host}:${port}`);
-      if (url.pathname === "/health") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, mode: "self-hosted", blobBackend: drive.blobBackend, sqlitePath: drive.sqlitePath }));
-        return;
-      }
-      if (apiKey && req.headers.authorization !== `Bearer ${apiKey}`) {
-        res.writeHead(401, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "Unauthorized" }));
-        return;
-      }
-      if (url.pathname === "/mcp" && req.method === "POST") {
-        const chunks: Buffer[] = [];
-        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        const agent = String(req.headers["x-mcpfs-agent"] ?? "mcp-http");
-        const actor = { agent, scopes: ["read", "write", "admin"] as ("read" | "write" | "admin")[] };
-        const out = Array.isArray(body)
-          ? await Promise.all(body.map((r) => drive.handleMcp(r, actor)))
-          : await drive.handleMcp(body, actor);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(out));
-        return;
-      }
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "Not found. Use GET /health or POST /mcp" }));
-    });
+    const onError = (err: unknown) => console.error("mcpfs serve: request failed:", err);
+    // Log instead of exiting, so one bug cannot silently take every agent's drive down
+    process.on("unhandledRejection", onError);
+    const server = createServer(
+      createMcpHttpHandler({
+        drive,
+        host,
+        port,
+        apiKey,
+        maxBodyBytes: positiveIntEnv(process.env.MCPFS_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES),
+        maxBatch: positiveIntEnv(process.env.MCPFS_MAX_BATCH, DEFAULT_MAX_BATCH),
+        batchConcurrency: DEFAULT_BATCH_CONCURRENCY,
+        onError,
+      }),
+    );
 
     server.listen(port, host, () => {
       console.error(`Cloud-MCPFS self-hosted MCP server listening on http://${host}:${port}/mcp (blobs: ${drive.blobBackend}, sqlite: ${drive.sqlitePath})`);

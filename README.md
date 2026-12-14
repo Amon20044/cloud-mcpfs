@@ -192,6 +192,8 @@ const hits = await drive.vfs.search("Agent Drive", { mode: "balanced" });
 node packages/cli/dist/index.js serve --port 8787
 ```
 
+`serve` answers a malformed body with a JSON-RPC error instead of exiting. Request bodies over `MCPFS_MAX_BODY_BYTES` (default 16 MiB) get `413`, and a batch may hold at most `MCPFS_MAX_BATCH` calls (default 100), run 8 at a time.
+
 ### 3. Optional: Deploy on Your Own Cloudflare Account (`packages/worker`)
 
 If you want global edge execution with SQLite Durable Objects + D1 FTS5 + R2 on **your own** Cloudflare account, `packages/worker` is included as an optional deployment template:
