@@ -1,0 +1,29 @@
+<!doctype html><meta charset=utf-8><link rel=stylesheet href=base.css><style>
+body{height:520px;padding:38px 46px}
+.top{display:flex;gap:10px;align-items:center}.top .r{margin-left:auto;color:var(--mut);font-size:14px}
+h2{font-size:84px;letter-spacing:-.045em;font-weight:800;margin-top:52px;line-height:1}
+h2 em{font-style:normal;background:linear-gradient(90deg,#60a5fa,#34d399,#fb923c);-webkit-background-clip:text;color:transparent}
+.tl{font-size:25px;font-weight:600;margin-top:12px;color:#d7deee}
+.ds{color:var(--mut);font-size:15.5px;line-height:1.55;width:640px;margin-top:10px}
+.code{position:absolute;right:46px;top:98px;width:520px;padding:16px 20px;font-size:13.5px;line-height:1.7}
+.code i{color:#6b7794;font-style:normal}.code b{color:#7dd3fc;font-weight:400}.code s{color:#fdba74;text-decoration:none}.code u{color:#86efac;text-decoration:none}
+.dots{display:flex;gap:7px;margin-bottom:8px}.dots span{width:11px;height:11px;border-radius:50%}
+.tiles{position:absolute;left:46px;right:46px;bottom:34px;display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
+.t{padding:16px 18px}.t b{font-size:30px;letter-spacing:-.03em;display:block}.t span{font-size:13.5px;font-weight:600;display:block;margin-top:2px}.t small{font-size:11.5px;color:var(--mut);display:block;margin-top:3px;font-family:"SF Mono",ui-monospace,monospace}
+</style>
+<div class=top><span class=pill style="color:var(--g)">● OPEN-SOURCE AGENT INFRASTRUCTURE</span><span class=pill>MIT LICENSE</span><span class=pill style="color:var(--b);border-color:#1e3a6e">MCP 2025-03-26</span><span class=pill style="color:var(--o);border-color:#5a3412">SELF-HOSTED · SQLITE FTS5 · R2 / S3 / LOCAL DISK</span><span class=r>github.com/Amon20044/cloud-mcpfs</span></div>
+<h2>Cloud-<em>MCPFS</em></h2>
+<div class=tl>Permanent storage. Disposable compute.</div>
+<div class=ds>A self-hosted, Linux/POSIX-modeled filesystem, 4-layer search engine, 4-tier AgentMemory and O(1) Copy-on-Write workspaces for agents that outlive any single conversation or container. Bring your own R2 / S3 or run on local disk.</div>
+<div class="card code mono"><div class=dots><span style=background:#ff5f57></span><span style=background:#febc2e></span><span style=background:#28c840></span></div>
+<i>// one line, your own SQLite + your own bucket</i><br>
+<b>const</b> drive = <u>createSelfHostedMcpfs</u>();<br>
+<i>// O(1) CoW branch: no blobs copied</i><br>
+<b>await</b> drive.vfs.<u>fork</u>(<s>"main"</s>, <s>"agent-042"</s>);<br>
+<b>const</b> hits = <b>await</b> drive.vfs.<u>search</u>(<s>"backoff"</s>, { mode: <s>"balanced"</s> });</div>
+<div class=tiles>
+<div class="card t"><b style=color:var(--g)>0.69 ms</b><span>stat at 1M files</span><small>p50 · 0.48 ms at 10M entries</small></div>
+<div class="card t"><b style=color:var(--b)>0.026 ms</b><span>O(1) CoW fork</span><small>p50 · 25 agents · 0 blobs</small></div>
+<div class="card t"><b style=color:var(--o)>93.14%</b><span>FastCDC bandwidth saved</span><small>128 B edit in a 2 MiB file</small></div>
+<div class="card t"><b style=color:var(--p)>10M</b><span>entries benchmarked</span><small>local SQLite · M5 laptop</small></div>
+<div class="card t"><b>56 tools</b><span>5 framework adapters</span><small>MCP · OpenAI · Claude · more</small></div></div>

@@ -15,18 +15,18 @@
 
 **Permanent storage. Disposable compute.**
 
-A persistent, Linux/POSIX-modeled cloud filesystem, resource-aware 4-layer search engine, 4-tier `AgentMemory`, and O(1) Copy-on-Write workspace engine for autonomous AI agents on **Cloudflare Workers, SQLite Durable Objects, D1 (FTS5), and R2 / S3** — with **zero hardcoded defaults** and **zero framework lock-in**.
+A persistent, Linux/POSIX-modeled cloud filesystem, resource-aware 4-layer search engine, 4-tier `AgentMemory`, and O(1) Copy-on-Write workspace engine for autonomous AI agents. **Self-hosted**: your own SQLite and your own R2 / S3 bucket (or local disk), with an optional Cloudflare Worker template for your own account — **zero hardcoded defaults** and **zero framework lock-in**.
 
 > *The agent is permanent. Its workspace and memory are permanent. Its computer is temporary.*
 
 > **How does `cloud-mcpfs` relate to OpenAI's `mcpfs`?**
-> OpenAI's `mcpfs` maps existing MCP servers onto a read-only local Linux filesystem so bash agents can call MCP tools like shell scripts. **`cloud-mcpfs` goes the other direction**: it is the persistent, writable, versioned cloud Linux filesystem and AI Agent Drive itself (backed by SQLite Durable Objects, D1 FTS5, and FastCDC R2/S3), exposing full file CRUD, surgical edits, O(1) CoW branches, and 4-tier AgentMemory over MCP, REST, SDKs, and FUSE3 so any disposable serverless sandbox can selectively pull only the workspace files and folders it needs.
+> OpenAI's `mcpfs` maps existing MCP servers onto a read-only local Linux filesystem so bash agents can call MCP tools like shell scripts. **`cloud-mcpfs` goes the other direction**: it is the persistent, writable, versioned cloud Linux filesystem and AI Agent Drive itself (SQLite metadata plus FastCDC content-addressed chunks in your own R2/S3 bucket or local disk), exposing full file CRUD, surgical edits, O(1) CoW branches, and 4-tier AgentMemory over MCP, REST, SDKs, and FUSE3 so any disposable serverless sandbox can selectively pull only the workspace files and folders it needs.
 
 ---
 
 ## Top-Level Architecture
 
-Cloud-MCPFS separates logical POSIX paths from immutable content-addressed R2/S3 chunks, so directory renames, CoW forks, snapshots, and small-file I/O happen inside SQLite Durable Objects in milliseconds without touching object storage.
+Cloud-MCPFS separates logical POSIX paths from immutable content-addressed R2/S3 chunks, so directory renames, CoW forks, snapshots, and small-file I/O happen inside SQLite in well under a millisecond locally, without touching object storage.
 
 <p align="center">
   <img src="./assets/architecture-top-level.png" alt="Cloud-MCPFS Top-Level Architecture" width="100%" />
@@ -38,7 +38,7 @@ Cloud-MCPFS separates logical POSIX paths from immutable content-addressed R2/S3
 | :-: | --- | --- | --- |
 | **01** | **Cloud File System** | **Production** | Stable-node POSIX VFS (`inodes`/`dentries`/symlinks/hardlinks), inline `<=16 KiB` + FastCDC R2 CAS, **56 canonical tools**, surgical line & unified-diff editing (`preview_patch`/`apply_patch`), `idempotencyKey`, `expectedVersion` CAS, per-file version history, reversible trash, branch-scoped xattrs, session-isolated `SessionNavigator`, Python FUSE3 mount |
 | **02** | **Cloud Memory** | **Production** | 4-tier `AgentMemory` (`working`, `episodic`, `semantic`, `procedural`), 4-layer parallel recall, `list`, `update`, `supersede` (xattr provenance), session CoW forks & O(1) rollback — no vector DB required |
-| **03** | **Cloud Workspace** | **Production** | Sharded SQLite Durable Object per workspace, O(1) CoW `fork`, named `snapshot`, instant `restore`, `diff`, conflict-checked 3-way `merge`, Hibernatable WS `inotify`, RBAC, audit log, grace-period GC |
+| **03** | **Cloud Workspace** | **Production** | SQLite-backed workspace (a sharded Durable Object per workspace on the optional Worker template), O(1) CoW `fork`, named `snapshot`, instant `restore`, `diff`, conflict-checked 3-way `merge`, Hibernatable WS `inotify`, RBAC, audit log, grace-period GC |
 | **04** | **Cloud Computer** | **Contract / Roadmap** | Typed `ComputeProvider` interface (`@mcpfs/core`) for optional temporary Sandbox / Docker / K8s / GPU compute attached to permanent workspaces |
 | **05** | **Cloud Knowledge** | **Contract / Roadmap** | Typed `SourceConnector` & `SourceProvenance` contracts for optional bulk resumable ingestion pipelines |
 | **06** | **Cloud Agent Runtime** | **Contract / Roadmap** | Typed `DurableJobSpec` & fenced `ResourceLease` contracts for 24×7 scheduled/event-driven agents |
@@ -62,35 +62,58 @@ See [docs/CAPABILITY-MATRIX.md](./docs/CAPABILITY-MATRIX.md) for the honest Phas
 </p>
 
 Explore full walkthroughs and code recipes in [docs/USE-CASES.md](./docs/USE-CASES.md):
-1. **Multi-Agent Coding Swarms:** Spawn 25–100 parallel CoW forks (`0.026 ms` local / `83.4 ms` live edge, **96.15% storage saved**) and merge cleanly with 3-way conflict detection.
+1. **Multi-Agent Coding Swarms:** Spawn 25–100 parallel CoW forks (`0.026 ms` locally, **96.15% storage saved** across 25 forks of a 2 MiB workspace) and merge cleanly with 3-way conflict detection.
 2. **24×7 Research & Monitoring Agents:** Keep workspaces and memory permanent while acquiring compute only during active bursts (30 s every 15 min = **48 min/day vs 1,440 min/day**, up to **96.7% compute time reduction**).
 3. **Cross-Framework Persistent Brain:** Share one diffable, rollback-safe Markdown memory filesystem across Claude, OpenAI / DeepSeek, Vercel AI SDK, LangGraph, and MCP clients.
-4. **Resource-Bounded Corpus Search:** Parallel `L0:cwd` + `L1:tree` + `L2:D1 FTS5` + budget-capped `L3:R2` (`quick` / `balanced` / `deep` / `adaptive`) with `extensions`, `exclude`, `maxScanBytes`, `deadlineMs`, and `usage` telemetry.
+4. **Resource-Bounded Corpus Search:** Parallel `L0:cwd` + `L1:tree` + `L2:SQLite FTS5` + budget-capped `L3:R2` (`quick` / `balanced` / `deep` / `adaptive`) with `extensions`, `exclude`, `maxScanBytes`, `deadlineMs`, and `usage` telemetry.
 5. **Human + AI Collaborative Workspaces:** Mount any branch locally via Linux FUSE3 (`/mnt/mcpfs`) while remote agents co-edit over Streamable HTTP `/mcp` with `flock`, `inotify`, and reversible `trash`.
 
 ---
 
-## Real Measured Production Benchmarks
+## Benchmarks: Does It Scale to Millions of Small Files?
 
-All numbers below are real measured runs (zero synthetic estimates). See full methodology and raw JSON in [BENCHMARKS.md](./BENCHMARKS.md).
+All numbers are real measured runs, local and reproducible with `pnpm bench:scale` (Node built-in SQLite, Apple M5, 512 B files, warm page cache, single writer). Methodology, p99s and raw JSON: [BENCHMARKS.md](./BENCHMARKS.md).
 
 <p align="center">
-  <img src="./assets/benchmarks-live.png" alt="Cloud-MCPFS Live Cloudflare Edge vs Raw R2 S3 Benchmarks" width="100%" />
+  <img src="./assets/benchmarks-scale.png" alt="Cloud-MCPFS scale benchmark: 10K to 10M entries" width="100%" />
 </p>
 
-| Operation | Cloud-MCPFS p50 | Raw R2 S3 p50 | Speedup | Why |
+| Entries | `stat` p50 | read 512 B p50 | create p50 | `readdir` of a 1,000-entry dir p50 | Bytes / entry |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 0.067 ms | 0.063 ms | 0.18 ms | 11.7 ms | 1,103 |
+| 100,000 | 0.076 ms | 0.077 ms | 0.20 ms | 12.5 ms | 1,106 |
+| 1,000,000 | 0.69 ms | 0.48 ms | 0.32 ms | 18.9 ms | 1,112 |
+| 10,000,000 (metadata only) | 0.48 ms | n/a | 0.98 ms | 849 ms for a **10,000**-entry dir | 184 (empty files) |
+
+**What this shows, honestly:**
+- **Lookups scale well.** Path resolution is one indexed B-tree probe per path component (verified with `EXPLAIN QUERY PLAN`), so `stat`, small reads and creates stay under 1 ms at 1M and 10M entries. It is not perfectly flat: `stat` is about 10x slower from 100K to 1M entries as the index outgrows the page cache.
+- **Small files don't hit the object store.** Files up to 16 KiB live inline in SQLite, so 10M small files means 10M rows, not 10M bucket objects. Storage is about 1.1 KB per 512 B file once versioning and indexes are counted.
+- **`readdir` is the known weak spot.** It grows with the size of one directory (not the whole table): roughly 12 to 19 ms per 1,000 entries, and 849 ms for 10,000. The planned fix is one query per directory plus a prepared-statement cache, plus revision compaction; indexes are created by the engine at bootstrap, so agents never manage indexes themselves.
+- **Not measured yet:** write amplification across many versions (the overwrite growth counter in the harness is unreliable and is being fixed), cold-cache reads, and concurrent writers at scale. The 10M row is metadata only.
+
+**Local `@mcpfs/core` kernel:** O(1) CoW fork **0.026 ms p50** (`33,388 forks/s`, **89.18% storage saved** across 100 agents) · O(1) snapshot **0.014 ms p50** · FastCDC mid-file 128 B edit in 2 MiB = **93.14% bandwidth saved** (`1.86 ms`) · 50-agent concurrent CAS writes = **50/50 exact (`0 lost updates`)**.
+
+<details>
+<summary>Reference run: the optional Cloudflare Worker template vs raw R2 (captured 2026-12-13)</summary>
+
+Captured once against a Worker deployed from `packages/worker` (that instance has since been removed; Cloud-MCPFS is self-hosted, so this is a reference for people who deploy the optional template, not a hosted-service claim). Client in India, over HTTPS.
+
+<p align="center">
+  <img src="./assets/benchmarks-live.png" alt="Reference run: Cloudflare Worker template vs raw R2 S3" width="100%" />
+</p>
+
+| Operation | Template p50 | Raw R2 S3 p50 | Speedup | Why |
 | --- | ---: | ---: | ---: | --- |
 | Atomic `rename` (`mv`) | **88.2 ms** | 1,164.1 ms | **13.20×** | Single SQLite metadata tx vs R2 copy + delete |
-| Write 4 KiB file | **94.9 ms** | 566.2 ms | **5.96×** | DO SQLite inline hot tier (0 R2 hops) |
+| Write 4 KiB file | **94.9 ms** | 566.2 ms | **5.96×** | SQLite inline hot tier (0 R2 hops) |
 | `stat` / `HEAD` metadata | **85.6 ms** | 302.2 ms | **3.53×** | Indexed SQLite inode lookup |
 | Write 256 KiB (dedup hit) | **209.8 ms** | 562.8 ms | **2.68×** | 0 R2 PUTs via SHA-256 FastCDC CAS |
-| Read 4 KiB file | **97.3 ms** | 228.4 ms | **2.35×** | Served directly from DO SQLite |
+| Read 4 KiB file | **97.3 ms** | 228.4 ms | **2.35×** | Served directly from SQLite |
 | Read 256 KiB (warm LRU) | **209.3 ms** | 270.8 ms | **1.29×** | Served from isolate hot chunk LRU |
-| 4-Layer Search (DO + D1 FTS5) | **109.3 ms** | n/a | — | Parallel `L0` + `L1` + `L2:D1 BM25` (`7 ms` server) |
-| Fork 2 MiB workspace (×25 agents) | **83.4 ms** | n/a | — | **96.15% storage saved** (`2 MiB` vs `52 MiB`) |
-| MCP JSON-RPC `/mcp` (`fs_read`) | **80.4 ms** | n/a | — | Full Streamable HTTP MCP round-trip |
 
-**Local `@mcpfs/core` Kernel:** O(1) CoW fork **0.026 ms p50** (`33,388 forks/s`, **89.18% storage saved** across 100 agents) · O(1) snapshot **0.014 ms p50** · FastCDC mid-file 128 B edit in 2 MiB = **93.14% bandwidth saved** (`1.86 ms`) · 50-agent concurrent CAS writes = **50/50 exact (`0 lost updates`)**.
+The gap is mostly network round trips: the engine answers metadata from SQLite in one hop while raw R2 needs several requests. Self-hosted next to your own bucket, expect the local numbers above.
+
+</details>
 
 ---
 
@@ -104,7 +127,7 @@ All numbers below are real measured runs (zero synthetic estimates). See full me
 | `packages/cli` | `@mcpfs/cli` | Linux CLI (`mcpfs ls`, `cat --lines X:Y`, `copy-lines`, `occurrences`, `search`, `fork`, `snapshot`, `merge`, `statfs`, `gc`) |
 | `packages/fuse` | `mcpfs-fuse` | Python Linux FUSE3 mount bridge (`python mcpfs_fuse.py <url> /mnt/mcpfs`) |
 | `skills/cloud-mcpfs` | Agent Skill | Standard `SKILL.md` + progressive `references/{filesystem,memory,runtime}.md` teaching agents surgical editing, budgeted search, memory provenance & safety |
-| `benchmarks` | `benchmarks` | Reproducible local & live Cloudflare edge benchmark suite + HTML report generator |
+| `benchmarks` | `benchmarks` | Reproducible benchmark suite: `bench:local`, `bench:scale` (up to 10M entries), optional `bench:cloud`, plus report generator |
 
 ---
 
@@ -192,7 +215,7 @@ npx wrangler secret put MCPFS_API_KEY --config packages/worker/wrangler.jsonc
 - [docs/SYSTEM-DESIGN.md](./docs/SYSTEM-DESIGN.md) — Deep dive into overlay MVCC, FastCDC, crash safety, and zero-hardcoding configuration.
 - [docs/AGENT-MEMORY.md](./docs/AGENT-MEMORY.md) — Building a forkable, rollback-safe long-term memory brain on Linux FS semantics.
 - [skills/cloud-mcpfs/SKILL.md](./skills/cloud-mcpfs/SKILL.md) — Agent Skill package with progressive references.
-- [BENCHMARKS.md](./BENCHMARKS.md) — Raw local & live Cloudflare edge benchmark results.
+- [BENCHMARKS.md](./BENCHMARKS.md) — Scale benchmark (10K to 10M entries), local kernel and FastCDC results, and the optional Worker-template reference run.
 
 ## Glama MCP Listing
 

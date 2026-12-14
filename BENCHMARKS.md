@@ -1,17 +1,17 @@
 # Cloud MCPFS Benchmarks
 
-Generated: 2026-12-13T19:02:40.919Z
+Generated: 2026-12-14T12:43:43.878Z
 
-All measurements below were captured directly from real runs (zero simulated or synthetic numbers). Reproduce locally with `pnpm bench:local` and against your live Cloudflare Worker + R2 bucket with `pnpm bench:cloud`.
+All measurements below were captured directly from real runs (zero simulated or synthetic numbers). Reproduce locally with `pnpm bench:local` and against your own Cloudflare Worker + R2 bucket with `pnpm bench:cloud` (optional). The scale benchmark (`pnpm bench:scale`) is fully local.
 
 ## 1. Environment
 
 - **Local machine:** Apple M5 (10 cores, 16 GiB RAM, darwin 27.0.0, Node v24.22.2)
 - **Live Cloudflare Edge:** Cloudflare Workers + SQLite Durable Objects (`McpfsWorkspace`) + Cloudflare R2 bucket `mcpfs`
 
-## 2. Live Cloudflare Edge: Cloud MCPFS vs Direct Raw R2 S3 Baseline
+## 2. Reference run: optional Cloudflare Worker template vs Direct Raw R2 S3
 
-Measured end-to-end over HTTPS from client to Cloudflare's edge network, comparing Cloud MCPFS (Durable Object SQLite + FastCDC R2 CAS) against direct AWS SigV4 requests to the exact same Cloudflare R2 bucket.
+Captured once on 2026-12-13 against a Worker deployed from `packages/worker` (that hosted instance has since been removed; the project is self-hosted, so these numbers are a reference for people who deploy the optional template, and are not a hosted-service claim). Measured end-to-end over HTTPS from client to Cloudflare's edge network, comparing Cloud MCPFS (Durable Object SQLite + FastCDC R2 CAS) against direct AWS SigV4 requests to the exact same Cloudflare R2 bucket.
 
 | Operation | MCPFS p50 (ms) | MCPFS p95 (ms) | Raw R2 p50 (ms) | Speedup | Why |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -74,3 +74,22 @@ Measured end-to-end over HTTPS from client to Cloudflare's edge network, compari
 | **FastCDC mid-file edit (insert 128 B in 2 MiB file)** | Uploaded **1** changed chunk(s) (140.4 KiB) out of 2.00 MiB (**93.14% upload bandwidth saved**) in 1.86 ms |
 | **3-way merge & instant snapshot rollback** | Merge applied 1 change(s) in **1.51 ms**; rollback after 10 mutations in **0.14 ms** |
 | **50 concurrent agents (optimistic CAS increment)** | Final counter **50/50** (**0 lost updates**, 1225 CAS retries in 186.2 ms) |
+
+
+## 5. Scale: 10K to 10M entries, mostly small files (local, SQLite)
+
+Runs entirely on this machine (Apple M5, Node v24.22.2, built-in SQLite in WAL mode, warm page cache, single writer, 512 B files). Reproduce with `pnpm bench:scale`; raw results in `benchmarks/results/scale.json`.
+
+| Entries | stat p50 / p99 (ms) | read 512 B p50 (ms) | create p50 / p99 (ms) | readdir, 1,000-entry dir p50 / p99 (ms) | Bytes per entry |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 0.067 / 0.104 | 0.063 | 0.182 / 1.23 | 11.7 / 19.6 | 1103 B |
+| 100,000 | 0.076 / 0.534 | 0.077 | 0.199 / 2.22 | 12.5 / 31.9 | 1106 B |
+| 1,000,000 | 0.689 / 3.11 | 0.480 | 0.322 / 3.49 | 18.9 / 51.4 | 1112 B |
+| 10,000,000 (metadata only) | 0.479 / 1.51 | n/a | 0.979 / 11.5 | 10,000-entry dir: 849 / 5306 | 184 B (empty files) |
+
+**Reading the results honestly:**
+- Path lookups scale well: one indexed B-tree probe per path component. stat stays under 1 ms at 1M and 10M entries, but it is not flat (about 10x from 100K to 1M entries as the index outgrows the page cache).
+- Directory listing is the weak spot and grows with directory size, not table size: about 12 to 19 ms per 1,000 entries and 849 ms for a 10,000-entry directory. The planned fix is one query per directory plus a prepared-statement cache; the cause is not yet confirmed by experiment.
+- About 1.1 KB per 512 B file at 1M entries (inode and dentry revisions plus indexes). The 10M row seeds metadata only, so its bytes per entry exclude content.
+- The overwrite database-growth counter reads 0 bytes, which is not trustworthy for append-only versioning (it likely reads file size before SQLite extends the file). Write-amplification claims are withheld until that measurement is fixed.
+- Caveats: warm cache, single writer, one machine. Totals will differ on other hardware and on workloads with deep directories or many versions per file.

@@ -1,0 +1,25 @@
+<!doctype html><meta charset=utf-8><link rel=stylesheet href=base.css><style>
+body{height:880px;padding:34px 40px}
+.lg{float:right;font-size:13px;color:var(--mut);margin-top:6px}
+.layer{margin-top:14px;padding:16px 20px;border-radius:18px;border:1px solid var(--line);background:#0b1120}
+.lh{font-size:12.5px;font-weight:800;letter-spacing:.1em;margin-bottom:12px;display:flex;align-items:center}.lh .pill{margin-left:auto;font-weight:500;color:var(--mut)}
+.cols{display:grid;gap:12px}.c5{grid-template-columns:repeat(5,1fr)}.c4{grid-template-columns:repeat(4,1fr)}.c3{grid-template-columns:repeat(3,1fr)}
+.bx{padding:12px 15px;border-radius:12px;background:var(--card);border:1px solid var(--line)}.bx b{font-size:15px;display:block}.bx small{display:block;margin-top:4px;font-size:12px;color:var(--mut);line-height:1.5;font-family:"SF Mono",ui-monospace,monospace}
+.arrow{text-align:center;color:var(--mut);font-size:12.5px;margin-top:10px;font-family:"SF Mono",ui-monospace,monospace}
+.tags{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
+.l1{border-color:#1e3a6e}.l2{border-color:#14532d}.l3{border-color:#5a3412}.l4{border-style:dashed;border-color:#3b2f6b}
+</style>
+<h1>Cloud-MCPFS: top-level architecture</h1><div class=lg><span style=color:var(--g)>●</span> runs in your process, container or VPS &nbsp; <span style=color:var(--p)>●</span> optional / roadmap</div>
+<div class=sub style=margin-bottom:4px>Self-hosted: one engine, many front doors. Permanent storage on your SQLite + your bucket; compute stays disposable.</div>
+<div class="layer l1"><div class=lh style=color:var(--b)>01 · FRONT DOORS (ONE CANONICAL 56-TOOL REGISTRY)<span class=pill>same JSON schema · POSIX errors</span></div>
+<div class="cols c5"><div class=bx><b>@mcpfs/sdk/node</b><small>createSelfHostedMcpfs()<br>reads your .env</small></div><div class=bx><b>mcpfs stdio</b><small>Claude Desktop · Cursor<br>T3 Code</small></div><div class=bx><b>mcpfs serve</b><small>Streamable HTTP /mcp<br>Docker · VPS · localhost</small></div><div class=bx><b>Framework adapters</b><small>OpenAI · Anthropic · Vercel AI<br>LangChain</small></div><div class=bx><b>FUSE3 mount</b><small>/mnt/mcpfs · humans<br>and tools see real files</small></div></div></div>
+<div class=arrow>▼ ActorContext RBAC (scopes · path prefixes · branches) · idempotencyKey · expectedVersion ▼</div>
+<div class="layer l2"><div class=lh style=color:var(--g)>02 · ENGINE (@mcpfs/core · ZERO HARDCODED DEFAULTS)<span class=pill>single-writer · crash-safe commits</span></div>
+<div class="cols c4"><div class=bx><b>Linux-style VFS</b><small>inodes · dentries · symlinks<br>hardlinks · xattrs · flock</small></div><div class=bx><b>Overlay MVCC branches</b><small>O(1) fork · snapshot · restore<br>3-way merge · version history</small></div><div class=bx><b>Surgical editing</b><small>line ops · unified patch<br>reversible trash · checksums</small></div><div class=bx><b>4-tier AgentMemory</b><small>working · episodic · semantic<br>procedural · supersede</small></div></div></div>
+<div class=arrow>▼ one metadata transaction per change · immutable content-addressed blobs ▼</div>
+<div class="layer l3"><div class=lh style=color:var(--o)>03 · STORAGE (BRING YOUR OWN)<span class=pill>no hosted service required</span></div>
+<div class="cols c3"><div class=bx style=border-color:#14532d><b style=color:var(--g)>SQLite (metadata + hot tier)</b><small>inode_revs · dentry_revs · B-tree indexes<br>files ≤ 16 KiB stored inline (0 object hops)</small><div class=tags><span class=tag>WAL</span><span class=tag>FTS5 BM25</span><span class=tag>idempotency ledger</span></div></div>
+<div class=bx style=border-color:#5a3412><b style=color:var(--o)>R2 / S3 / local disk (CAS)</b><small>FastCDC 32K/64K/256K chunks · SHA-256<br>onlyIfAbsent PUTs · grace-period GC</small><div class=tags><span class=tag>93% edit dedup</span><span class=tag>renames move 0 blobs</span></div></div>
+<div class=bx style=border-color:#1e3a6e><b style=color:var(--b)>4-layer resource-aware search</b><small>L0 cwd · L1 tree · L2 SQLite FTS5 · L3 capped scan<br>quick · balanced · deep · adaptive</small><div class=tags><span class=tag>maxScanBytes</span><span class=tag>deadlineMs</span><span class=tag>usage telemetry</span></div></div></div></div>
+<div class="layer l4" style="margin-top:14px"><div class=lh style=color:var(--p)>04–06 · OPTIONAL EXTENSION CONTRACTS (TYPED INTERFACES, NEVER REQUIRED)<span class=pill>plus an optional Cloudflare Worker template for your own account</span></div>
+<div class="cols c4"><div class=bx><b>ComputeProvider</b><small>sandbox · Docker · K8s: hydrate only<br>needed paths, run, commit, destroy</small></div><div class=bx><b>SourceConnector</b><small>bulk resumable ingestion with<br>SHA-256 provenance</small></div><div class=bx><b>DurableJobSpec · ResourceLease</b><small>fenced leases for 24×7 agents</small></div><div class=bx><b>packages/worker</b><small>deploy DO SQLite + D1 + R2 on<br>your own Cloudflare account</small></div></div></div>

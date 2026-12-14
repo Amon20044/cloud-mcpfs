@@ -37,6 +37,7 @@
     "check": "pnpm typecheck && pnpm test",
     "bench:local": "node --experimental-strip-types benchmarks/src/bench-engine.ts",
     "bench:cloud": "node --experimental-strip-types benchmarks/src/bench-cloud.ts",
+    "bench:scale": "node --experimental-strip-types benchmarks/src/bench-scale.ts",
     "bench:report": "node --experimental-strip-types benchmarks/src/report.ts",
     "deploy": "pnpm --filter @mcpfs/worker deploy"
   },

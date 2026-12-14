@@ -1,0 +1,322 @@
+{
+  "suite": "scale",
+  "generatedAt": "2026-12-14T12:12:33.136Z",
+  "environment": {
+    "node": "v24.22.2",
+    "os": "darwin 27.0.0",
+    "cpu": "Apple M5",
+    "cores": 10,
+    "ramGiB": 16
+  },
+  "configuration": {
+    "sizes": [
+      10000,
+      100000,
+      1000000
+    ],
+    "bulkEntries": 10000000,
+    "contentBytes": 512
+  },
+  "real": [
+    {
+      "entries": 10000,
+      "contentBytes": 512,
+      "createWallMs": 2204.9,
+      "createOpsPerSec": 4535.3,
+      "dbBytes": 11026432,
+      "bytesPerEntry": 1102.6,
+      "ops": [
+        {
+          "name": "stat (10000 entries)",
+          "samples": 2000,
+          "minMs": 0.058,
+          "p50Ms": 0.067,
+          "p90Ms": 0.072,
+          "p95Ms": 0.077,
+          "p99Ms": 0.104,
+          "maxMs": 11.637,
+          "meanMs": 0.074,
+          "totalMs": 148.536,
+          "opsPerSec": 13464.8
+        },
+        {
+          "name": "readFile 512 B (10000 entries)",
+          "samples": 500,
+          "minMs": 0.059,
+          "p50Ms": 0.063,
+          "p90Ms": 0.072,
+          "p95Ms": 0.079,
+          "p99Ms": 0.17,
+          "maxMs": 9.509,
+          "meanMs": 0.086,
+          "totalMs": 42.836,
+          "opsPerSec": 11672.5,
+          "bytesPerOp": 512,
+          "mbPerSec": 5.7
+        },
+        {
+          "name": "readdir (dir with 1000 entries)",
+          "samples": 200,
+          "minMs": 10.665,
+          "p50Ms": 11.661,
+          "p90Ms": 16.165,
+          "p95Ms": 17.573,
+          "p99Ms": 19.622,
+          "maxMs": 22.758,
+          "meanMs": 12.753,
+          "totalMs": 2550.529,
+          "opsPerSec": 78.4
+        },
+        {
+          "name": "create new file (10000 entries)",
+          "samples": 200,
+          "minMs": 0.164,
+          "p50Ms": 0.182,
+          "p90Ms": 0.211,
+          "p95Ms": 0.245,
+          "p99Ms": 1.231,
+          "maxMs": 3.571,
+          "meanMs": 0.22,
+          "totalMs": 44.069,
+          "opsPerSec": 4538.4
+        },
+        {
+          "name": "overwrite existing file (10000 entries)",
+          "samples": 200,
+          "minMs": 0.162,
+          "p50Ms": 0.181,
+          "p90Ms": 0.219,
+          "p95Ms": 0.235,
+          "p99Ms": 0.511,
+          "maxMs": 2.986,
+          "meanMs": 0.21,
+          "totalMs": 42.098,
+          "opsPerSec": 4750.9,
+          "bytesPerOp": 512,
+          "mbPerSec": 2.32
+        }
+      ],
+      "overwriteDbGrowthBytes": 0,
+      "overwriteDbGrowthPerOp": 0
+    },
+    {
+      "entries": 100000,
+      "contentBytes": 512,
+      "createWallMs": 24623.7,
+      "createOpsPerSec": 4061.1,
+      "dbBytes": 110559232,
+      "bytesPerEntry": 1105.6,
+      "ops": [
+        {
+          "name": "stat (100000 entries)",
+          "samples": 2000,
+          "minMs": 0.064,
+          "p50Ms": 0.076,
+          "p90Ms": 0.216,
+          "p95Ms": 0.324,
+          "p99Ms": 0.534,
+          "maxMs": 1.747,
+          "meanMs": 0.11,
+          "totalMs": 219.72,
+          "opsPerSec": 9102.5
+        },
+        {
+          "name": "readFile 512 B (100000 entries)",
+          "samples": 500,
+          "minMs": 0.069,
+          "p50Ms": 0.077,
+          "p90Ms": 0.113,
+          "p95Ms": 0.229,
+          "p99Ms": 0.28,
+          "maxMs": 0.423,
+          "meanMs": 0.093,
+          "totalMs": 46.501,
+          "opsPerSec": 10752.5,
+          "bytesPerOp": 512,
+          "mbPerSec": 5.25
+        },
+        {
+          "name": "readdir (dir with 1000 entries)",
+          "samples": 200,
+          "minMs": 11.394,
+          "p50Ms": 12.54,
+          "p90Ms": 13.668,
+          "p95Ms": 29.49,
+          "p99Ms": 31.862,
+          "maxMs": 55.169,
+          "meanMs": 13.754,
+          "totalMs": 2750.881,
+          "opsPerSec": 72.7
+        },
+        {
+          "name": "create new file (100000 entries)",
+          "samples": 200,
+          "minMs": 0.18,
+          "p50Ms": 0.199,
+          "p90Ms": 0.243,
+          "p95Ms": 0.301,
+          "p99Ms": 2.218,
+          "maxMs": 14.798,
+          "meanMs": 0.314,
+          "totalMs": 62.775,
+          "opsPerSec": 3186
+        },
+        {
+          "name": "overwrite existing file (100000 entries)",
+          "samples": 200,
+          "minMs": 0.174,
+          "p50Ms": 0.199,
+          "p90Ms": 0.442,
+          "p95Ms": 0.541,
+          "p99Ms": 1.028,
+          "maxMs": 6.771,
+          "meanMs": 0.312,
+          "totalMs": 62.459,
+          "opsPerSec": 3202.1,
+          "bytesPerOp": 512,
+          "mbPerSec": 1.56
+        }
+      ],
+      "overwriteDbGrowthBytes": 0,
+      "overwriteDbGrowthPerOp": 0
+    },
+    {
+      "entries": 1000000,
+      "contentBytes": 512,
+      "createWallMs": 430527.9,
+      "createOpsPerSec": 2322.7,
+      "dbBytes": 1111502848,
+      "bytesPerEntry": 1111.5,
+      "ops": [
+        {
+          "name": "stat (1000000 entries)",
+          "samples": 2000,
+          "minMs": 0.127,
+          "p50Ms": 0.689,
+          "p90Ms": 1.523,
+          "p95Ms": 1.951,
+          "p99Ms": 3.106,
+          "maxMs": 5.848,
+          "meanMs": 0.852,
+          "totalMs": 1704.612,
+          "opsPerSec": 1173.3
+        },
+        {
+          "name": "readFile 512 B (1000000 entries)",
+          "samples": 500,
+          "minMs": 0.123,
+          "p50Ms": 0.48,
+          "p90Ms": 0.806,
+          "p95Ms": 0.888,
+          "p99Ms": 1.243,
+          "maxMs": 4.198,
+          "meanMs": 0.504,
+          "totalMs": 252.156,
+          "opsPerSec": 1982.9,
+          "bytesPerOp": 512,
+          "mbPerSec": 0.97
+        },
+        {
+          "name": "readdir (dir with 1000 entries)",
+          "samples": 200,
+          "minMs": 15.087,
+          "p50Ms": 18.938,
+          "p90Ms": 24.961,
+          "p95Ms": 41.512,
+          "p99Ms": 51.423,
+          "maxMs": 79.988,
+          "meanMs": 21.395,
+          "totalMs": 4278.952,
+          "opsPerSec": 46.7
+        },
+        {
+          "name": "create new file (1000000 entries)",
+          "samples": 200,
+          "minMs": 0.291,
+          "p50Ms": 0.322,
+          "p90Ms": 0.508,
+          "p95Ms": 0.643,
+          "p99Ms": 3.494,
+          "maxMs": 5.166,
+          "meanMs": 0.443,
+          "totalMs": 88.653,
+          "opsPerSec": 2256
+        },
+        {
+          "name": "overwrite existing file (1000000 entries)",
+          "samples": 200,
+          "minMs": 0.264,
+          "p50Ms": 0.718,
+          "p90Ms": 1,
+          "p95Ms": 1.089,
+          "p99Ms": 1.506,
+          "maxMs": 7.576,
+          "meanMs": 0.765,
+          "totalMs": 152.933,
+          "opsPerSec": 1307.8,
+          "bytesPerOp": 512,
+          "mbPerSec": 0.64
+        }
+      ],
+      "overwriteDbGrowthBytes": 0,
+      "overwriteDbGrowthPerOp": 0
+    }
+  ],
+  "bulk": [
+    {
+      "seededEntries": 10000000,
+      "seedWallMs": 253255.9,
+      "dbBytes": 1836031768,
+      "bytesPerEntry": 183.6,
+      "ops": [
+        {
+          "name": "stat (10000000 seeded entries)",
+          "samples": 2000,
+          "minMs": 0.123,
+          "p50Ms": 0.479,
+          "p90Ms": 0.821,
+          "p95Ms": 0.978,
+          "p99Ms": 1.507,
+          "maxMs": 18.693,
+          "meanMs": 0.52,
+          "totalMs": 1040.776,
+          "opsPerSec": 1921.6
+        },
+        {
+          "name": "readdir (10000 entries)",
+          "samples": 50,
+          "minMs": 368.913,
+          "p50Ms": 849.227,
+          "p90Ms": 2479.183,
+          "p95Ms": 4276.144,
+          "p99Ms": 5305.629,
+          "maxMs": 5305.629,
+          "meanMs": 1324.586,
+          "totalMs": 66229.281,
+          "opsPerSec": 0.8
+        },
+        {
+          "name": "create new file (10000000 seeded entries)",
+          "samples": 100,
+          "minMs": 0.545,
+          "p50Ms": 0.979,
+          "p90Ms": 1.758,
+          "p95Ms": 2.018,
+          "p99Ms": 11.497,
+          "maxMs": 11.654,
+          "meanMs": 1.323,
+          "totalMs": 132.32,
+          "opsPerSec": 755.7
+        }
+      ],
+      "notes": "Seeded via direct SQL inserts into inode_revs/dentry_revs with the real schema indexes. File contents are empty, so this isolates metadata B-tree scaling. Engine operations afterwards are real."
+    }
+  ],
+  "knowledge": {
+    "metadataModel": "Each file costs one inode_revs row plus one dentry_revs row per version, both keyed by a (branch_id, ...) primary key. SQLite maintains those B-tree indexes automatically; the agent never manages them.",
+    "lookupModel": "Path lookup is one indexed primary-key probe per path component (branch_id, parent_ino, name, seq <= head ORDER BY seq DESC LIMIT 1). Cost grows with B-tree depth (O(log N)), not with N linearly.",
+    "smallFileModel": "Files <= inlineThresholdBytes (16 KiB) keep their bytes in inode_revs.inline_data, so there is no R2/S3 object per small file. Only CAS-backed files add file_manifests rows and blob objects.",
+    "amplification": "Write amplification comes from append-only versioning (every overwrite adds a row) and from inline payloads sharing the inode B-tree. Read amplification at scale is dominated by page-cache misses on B-tree probes, not by full table scans.",
+    "caveats": "Page cache is warm (no drop_caches without sudo), single-process, single-writer connection. Bulk entries have empty contents. Durable Object / D1 numbers differ by transport latency, not by algorithmic complexity."
+  }
+}

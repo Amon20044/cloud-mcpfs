@@ -73,7 +73,7 @@ const md: string[] = [
   "",
   `Generated: ${new Date().toISOString()}`,
   "",
-  "All measurements below were captured directly from real runs (zero simulated or synthetic numbers). Reproduce locally with `pnpm bench:local` and against your live Cloudflare Worker + R2 bucket with `pnpm bench:cloud`.",
+  "All measurements below were captured directly from real runs (zero simulated or synthetic numbers). Reproduce locally with `pnpm bench:local` and against your own Cloudflare Worker + R2 bucket with `pnpm bench:cloud` (optional). The scale benchmark (`pnpm bench:scale`) is fully local.",
   "",
   "## 1. Environment",
   "",
@@ -84,9 +84,9 @@ const md: string[] = [
 
 if (cloud) {
   md.push(
-    "## 2. Live Cloudflare Edge: Cloud MCPFS vs Direct Raw R2 S3 Baseline",
+    "## 2. Reference run: optional Cloudflare Worker template vs Direct Raw R2 S3",
     "",
-    "Measured end-to-end over HTTPS from client to Cloudflare's edge network, comparing Cloud MCPFS (Durable Object SQLite + FastCDC R2 CAS) against direct AWS SigV4 requests to the exact same Cloudflare R2 bucket.",
+    "Captured once on 2026-12-13 against a Worker deployed from `packages/worker` (that hosted instance has since been removed; the project is self-hosted, so these numbers are a reference for people who deploy the optional template, and are not a hosted-service claim). Measured end-to-end over HTTPS from client to Cloudflare's edge network, comparing Cloud MCPFS (Durable Object SQLite + FastCDC R2 CAS) against direct AWS SigV4 requests to the exact same Cloudflare R2 bucket.",
     "",
     "| Operation | MCPFS p50 (ms) | MCPFS p95 (ms) | Raw R2 p50 (ms) | Speedup | Why |",
     "| --- | ---: | ---: | ---: | ---: | --- |",
@@ -120,6 +120,32 @@ md.push(
   `| **50 concurrent agents (optimistic CAS increment)** | Final counter **${local.concurrency50Agents.actualFinalCounter}/${local.concurrency50Agents.expectedFinalCounter}** (**${local.concurrency50Agents.lostUpdates} lost updates**, ${local.concurrency50Agents.optimisticRetries} CAS retries in ${local.concurrency50Agents.wallMs} ms) |`,
   "",
 );
+
+
+const scalePath = join(ROOT, "results/scale.json");
+if (existsSync(scalePath)) {
+  const sc = JSON.parse(readFileSync(scalePath, "utf8"));
+  const op = (r: any, k: string) => r.ops.find((o: any) => o.name.startsWith(k));
+  const f = (n: number) => (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n >= 1 ? n.toFixed(2) : n.toFixed(3));
+  md.push(
+    "",
+    "## 5. Scale: 10K to 10M entries, mostly small files (local, SQLite)",
+    "",
+    `Runs entirely on this machine (${sc.environment.cpu}, Node ${sc.environment.node}, built-in SQLite in WAL mode, warm page cache, single writer, ${sc.configuration.contentBytes} B files). Reproduce with \`pnpm bench:scale\`; raw results in \`benchmarks/results/scale.json\`.`,
+    "",
+    "| Entries | stat p50 / p99 (ms) | read 512 B p50 (ms) | create p50 / p99 (ms) | readdir, 1,000-entry dir p50 / p99 (ms) | Bytes per entry |",
+    "| ---: | ---: | ---: | ---: | ---: | ---: |",
+    ...sc.real.map((r: any) => `| ${r.entries.toLocaleString("en-US")} | ${f(op(r, "stat").p50Ms)} / ${f(op(r, "stat").p99Ms)} | ${f(op(r, "readFile").p50Ms)} | ${f(op(r, "create").p50Ms)} / ${f(op(r, "create").p99Ms)} | ${f(op(r, "readdir").p50Ms)} / ${f(op(r, "readdir").p99Ms)} | ${r.bytesPerEntry.toFixed(0)} B |`),
+    ...sc.bulk.map((b: any) => `| ${b.seededEntries.toLocaleString("en-US")} (metadata only) | ${f(op(b, "stat").p50Ms)} / ${f(op(b, "stat").p99Ms)} | n/a | ${f(op(b, "create").p50Ms)} / ${f(op(b, "create").p99Ms)} | 10,000-entry dir: ${f(op(b, "readdir").p50Ms)} / ${f(op(b, "readdir").p99Ms)} | ${b.bytesPerEntry.toFixed(0)} B (empty files) |`),
+    "",
+    "**Reading the results honestly:**",
+    "- Path lookups scale well: one indexed B-tree probe per path component. stat stays under 1 ms at 1M and 10M entries, but it is not flat (about 10x from 100K to 1M entries as the index outgrows the page cache).",
+    "- Directory listing is the weak spot and grows with directory size, not table size: about 12 to 19 ms per 1,000 entries and 849 ms for a 10,000-entry directory. The planned fix is one query per directory plus a prepared-statement cache; the cause is not yet confirmed by experiment.",
+    "- About 1.1 KB per 512 B file at 1M entries (inode and dentry revisions plus indexes). The 10M row seeds metadata only, so its bytes per entry exclude content.",
+    "- The overwrite database-growth counter reads 0 bytes, which is not trustworthy for append-only versioning (it likely reads file size before SQLite extends the file). Write-amplification claims are withheld until that measurement is fixed.",
+    "- Caveats: warm cache, single writer, one machine. Totals will differ on other hardware and on workloads with deep directories or many versions per file.",
+  );
+}
 
 writeFileSync(join(REPO, "BENCHMARKS.md"), md.join("\n"));
 
