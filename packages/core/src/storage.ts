@@ -40,6 +40,7 @@ export interface BlobStore {
 /* ==================== 1. Node.js Built-in SQLite Adapter (Node 22+/24) ==================== */
 
 export interface NodeDatabaseSyncLike {
+  close?(): void;
   exec(sql: string): void;
   prepare(sql: string): {
     all(...params: unknown[]): unknown[];
@@ -48,30 +49,76 @@ export interface NodeDatabaseSyncLike {
   };
 }
 
+export interface NodeSqliteAdapterOptions {
+  /** Maximum retained prepared statements; 0 disables caching. */
+  maxCachedStatements?: number;
+}
+
 export class NodeSqliteAdapter implements SqlAdapter {
   private readonly db: NodeDatabaseSyncLike;
   private txDepth = 0;
+  private readonly statements = new Map<string, ReturnType<NodeDatabaseSyncLike["prepare"]>>();
+  private readonly maxCachedStatements: number;
+  private closed = false;
 
-  constructor(db: NodeDatabaseSyncLike) {
+  constructor(db: NodeDatabaseSyncLike, options: NodeSqliteAdapterOptions = {}) {
+    const capacity = options.maxCachedStatements ?? 512;
+    if (!Number.isSafeInteger(capacity) || capacity < 0) {
+      throw new RangeError("maxCachedStatements must be a non-negative safe integer");
+    }
+    this.maxCachedStatements = capacity;
     this.db = db;
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
   }
 
   exec(sql: string): void {
+    this.assertOpen();
+    // Schema-changing SQL can invalidate previously prepared statements.
+    this.statements.clear();
     this.db.exec(sql);
   }
 
+  /** Release cached statements and close the database if the supplied handle supports it. */
+  close(): void {
+    if (this.closed) return;
+    this.statements.clear();
+    this.closed = true;
+    this.db.close?.();
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error("NodeSqliteAdapter is closed");
+  }
+
+  private statement(sql: string): ReturnType<NodeDatabaseSyncLike["prepare"]> {
+    this.assertOpen();
+    const cached = this.statements.get(sql);
+    if (cached) {
+      this.statements.delete(sql);
+      this.statements.set(sql, cached);
+      return cached;
+    }
+    const prepared = this.db.prepare(sql);
+    if (this.maxCachedStatements > 0) {
+      if (this.statements.size >= this.maxCachedStatements) {
+        this.statements.delete(this.statements.keys().next().value!);
+      }
+      this.statements.set(sql, prepared);
+    }
+    return prepared;
+  }
+
   all<T = Record<string, unknown>>(sql: string, ...params: SqlParam[]): T[] {
-    return this.db.prepare(sql).all(...params) as T[];
+    return this.statement(sql).all(...params) as T[];
   }
 
   first<T = Record<string, unknown>>(sql: string, ...params: SqlParam[]): T | null {
-    const row = this.db.prepare(sql).get(...params);
+    const row = this.statement(sql).get(...params);
     return (row as T | undefined) ?? null;
   }
 
   run(sql: string, ...params: SqlParam[]): { changes: number; lastInsertRowid?: number } {
-    const res = this.db.prepare(sql).run(...params);
+    const res = this.statement(sql).run(...params);
     return {
       changes: Number(res.changes),
       lastInsertRowid: res.lastInsertRowid !== undefined ? Number(res.lastInsertRowid) : undefined,
@@ -79,6 +126,7 @@ export class NodeSqliteAdapter implements SqlAdapter {
   }
 
   transaction<T>(fn: () => T): T {
+    this.assertOpen();
     const isOuter = this.txDepth === 0;
     this.txDepth++;
     if (isOuter) this.db.exec("BEGIN IMMEDIATE");

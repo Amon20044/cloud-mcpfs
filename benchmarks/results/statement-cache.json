@@ -1,0 +1,896 @@
+{
+  "description": "Three sequential before/after trials; each before uses unchanged main, each after uses the statement-cache implementation. All operations are included. Times are milliseconds; p50/p95 are per-run statistics, not pooled samples.",
+  "baselineCommit": "2b8934c",
+  "candidateStorageBlob": "dd164f52e275de934068a0cfea1b7147c0b27400",
+  "commands": [
+    "pnpm bench:local",
+    "pnpm bench:scale --sizes=10000 --bulk=100000 --content=512"
+  ],
+  "maxCachedStatements": 512,
+  "measurements": {
+    "local": [
+      {
+        "name": "stat (shallow /sym-target -> symlink)",
+        "samplesPerRun": 500,
+        "beforeP50Ms": [
+          0.228,
+          0.221,
+          0.236
+        ],
+        "beforeP95Ms": [
+          0.369,
+          0.368,
+          0.583
+        ],
+        "afterP50Ms": [
+          0.051,
+          0.053,
+          0.051
+        ],
+        "afterP95Ms": [
+          0.084,
+          0.107,
+          0.099
+        ]
+      },
+      {
+        "name": "stat (6-level deep path)",
+        "samplesPerRun": 500,
+        "beforeP50Ms": [
+          0.187,
+          0.18,
+          0.185
+        ],
+        "beforeP95Ms": [
+          0.301,
+          0.269,
+          0.39
+        ],
+        "afterP50Ms": [
+          0.043,
+          0.044,
+          0.043
+        ],
+        "afterP95Ms": [
+          0.058,
+          0.072,
+          0.073
+        ]
+      },
+      {
+        "name": "mkdir (single dir)",
+        "samplesPerRun": 300,
+        "beforeP50Ms": [
+          0.126,
+          0.126,
+          0.126
+        ],
+        "beforeP95Ms": [
+          0.202,
+          0.201,
+          0.216
+        ],
+        "afterP50Ms": [
+          0.04,
+          0.04,
+          0.039
+        ],
+        "afterP95Ms": [
+          0.188,
+          0.088,
+          0.069
+        ]
+      },
+      {
+        "name": "readdir (10 entries)",
+        "samplesPerRun": 150,
+        "beforeP50Ms": [
+          0.245,
+          0.246,
+          0.244
+        ],
+        "beforeP95Ms": [
+          0.393,
+          0.38,
+          0.39
+        ],
+        "afterP50Ms": [
+          0.08,
+          0.079,
+          0.081
+        ],
+        "afterP95Ms": [
+          0.135,
+          0.163,
+          0.132
+        ]
+      },
+      {
+        "name": "readdir (100 entries)",
+        "samplesPerRun": 150,
+        "beforeP50Ms": [
+          1.851,
+          1.86,
+          1.996
+        ],
+        "beforeP95Ms": [
+          3.262,
+          3.12,
+          3.369
+        ],
+        "afterP50Ms": [
+          0.63,
+          0.633,
+          0.654
+        ],
+        "afterP95Ms": [
+          0.933,
+          0.92,
+          1.389
+        ]
+      },
+      {
+        "name": "readdir (1000 entries)",
+        "samplesPerRun": 40,
+        "beforeP50Ms": [
+          20.7,
+          20.331,
+          21.451
+        ],
+        "beforeP95Ms": [
+          25.977,
+          22.582,
+          27.217
+        ],
+        "afterP50Ms": [
+          7.925,
+          6.994,
+          7.287
+        ],
+        "afterP95Ms": [
+          23.999,
+          8.531,
+          16.435
+        ]
+      },
+      {
+        "name": "rename (atomic POSIX)",
+        "samplesPerRun": 400,
+        "beforeP50Ms": [
+          0.151,
+          0.143,
+          0.151
+        ],
+        "beforeP95Ms": [
+          0.324,
+          0.238,
+          0.331
+        ],
+        "afterP50Ms": [
+          0.045,
+          0.046,
+          0.043
+        ],
+        "afterP95Ms": [
+          0.095,
+          0.128,
+          0.055
+        ]
+      },
+      {
+        "name": "write 1 KiB (SQLite inline)",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          0.313,
+          0.203,
+          0.228
+        ],
+        "beforeP95Ms": [
+          0.975,
+          0.351,
+          0.405
+        ],
+        "afterP50Ms": [
+          0.109,
+          0.094,
+          0.076
+        ],
+        "afterP95Ms": [
+          1.989,
+          0.202,
+          0.153
+        ]
+      },
+      {
+        "name": "read-hot 1 KiB (SQLite inline)",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          0.076,
+          0.076,
+          0.076
+        ],
+        "beforeP95Ms": [
+          0.181,
+          0.124,
+          0.145
+        ],
+        "afterP50Ms": [
+          0.019,
+          0.021,
+          0.019
+        ],
+        "afterP95Ms": [
+          0.027,
+          0.052,
+          0.026
+        ]
+      },
+      {
+        "name": "write 4 KiB (SQLite inline)",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          0.28,
+          0.22,
+          0.22
+        ],
+        "beforeP95Ms": [
+          0.534,
+          0.383,
+          0.471
+        ],
+        "afterP50Ms": [
+          0.115,
+          0.085,
+          0.079
+        ],
+        "afterP95Ms": [
+          0.672,
+          0.145,
+          0.153
+        ]
+      },
+      {
+        "name": "read-hot 4 KiB (SQLite inline)",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          0.077,
+          0.075,
+          0.073
+        ],
+        "beforeP95Ms": [
+          0.159,
+          0.139,
+          0.092
+        ],
+        "afterP50Ms": [
+          0.022,
+          0.022,
+          0.021
+        ],
+        "afterP95Ms": [
+          0.029,
+          0.027,
+          0.024
+        ]
+      },
+      {
+        "name": "write 16 KiB (SQLite inline boundary)",
+        "samplesPerRun": 120,
+        "beforeP50Ms": [
+          0.222,
+          0.225,
+          0.408
+        ],
+        "beforeP95Ms": [
+          0.341,
+          0.369,
+          1.586
+        ],
+        "afterP50Ms": [
+          0.399,
+          0.091,
+          0.103
+        ],
+        "afterP95Ms": [
+          3.055,
+          0.224,
+          0.191
+        ]
+      },
+      {
+        "name": "read-hot 16 KiB (SQLite inline boundary)",
+        "samplesPerRun": 120,
+        "beforeP50Ms": [
+          0.076,
+          0.08,
+          0.089
+        ],
+        "beforeP95Ms": [
+          0.083,
+          0.1,
+          0.441
+        ],
+        "afterP50Ms": [
+          0.027,
+          0.025,
+          0.024
+        ],
+        "afterP95Ms": [
+          0.101,
+          0.03,
+          0.029
+        ]
+      },
+      {
+        "name": "write 64 KiB (FastCDC CAS)",
+        "samplesPerRun": 80,
+        "beforeP50Ms": [
+          0.389,
+          0.377,
+          0.428
+        ],
+        "beforeP95Ms": [
+          1.308,
+          1.235,
+          1.867
+        ],
+        "afterP50Ms": [
+          0.602,
+          0.262,
+          0.223
+        ],
+        "afterP95Ms": [
+          3.211,
+          1.299,
+          0.894
+        ]
+      },
+      {
+        "name": "read-hot 64 KiB (FastCDC CAS)",
+        "samplesPerRun": 80,
+        "beforeP50Ms": [
+          0.095,
+          0.091,
+          0.093
+        ],
+        "beforeP95Ms": [
+          0.11,
+          0.156,
+          0.173
+        ],
+        "afterP50Ms": [
+          0.038,
+          0.035,
+          0.031
+        ],
+        "afterP95Ms": [
+          0.205,
+          0.071,
+          0.041
+        ]
+      },
+      {
+        "name": "write 256 KiB (FastCDC CAS)",
+        "samplesPerRun": 40,
+        "beforeP50Ms": [
+          0.748,
+          0.789,
+          0.736
+        ],
+        "beforeP95Ms": [
+          2.543,
+          2.626,
+          3.208
+        ],
+        "afterP50Ms": [
+          1.682,
+          0.581,
+          0.582
+        ],
+        "afterP95Ms": [
+          5.633,
+          2.419,
+          2.729
+        ]
+      },
+      {
+        "name": "read-hot 256 KiB (FastCDC CAS)",
+        "samplesPerRun": 40,
+        "beforeP50Ms": [
+          0.107,
+          0.106,
+          0.107
+        ],
+        "beforeP95Ms": [
+          0.136,
+          0.137,
+          0.136
+        ],
+        "afterP50Ms": [
+          0.06,
+          0.056,
+          0.063
+        ],
+        "afterP95Ms": [
+          0.132,
+          0.133,
+          0.167
+        ]
+      },
+      {
+        "name": "write 1 MiB (FastCDC CAS)",
+        "samplesPerRun": 20,
+        "beforeP50Ms": [
+          2.089,
+          2.088,
+          2.258
+        ],
+        "beforeP95Ms": [
+          3.741,
+          3.018,
+          4.249
+        ],
+        "afterP50Ms": [
+          2.508,
+          1.836,
+          1.986
+        ],
+        "afterP95Ms": [
+          3.885,
+          2.655,
+          3.072
+        ]
+      },
+      {
+        "name": "read-hot 1 MiB (FastCDC CAS)",
+        "samplesPerRun": 20,
+        "beforeP50Ms": [
+          0.213,
+          0.217,
+          0.206
+        ],
+        "beforeP95Ms": [
+          0.242,
+          0.268,
+          0.229
+        ],
+        "afterP50Ms": [
+          0.174,
+          0.192,
+          0.146
+        ],
+        "afterP95Ms": [
+          0.715,
+          0.347,
+          0.37
+        ]
+      },
+      {
+        "name": "write 4 MiB (FastCDC CAS)",
+        "samplesPerRun": 8,
+        "beforeP50Ms": [
+          7.217,
+          7.192,
+          8.142
+        ],
+        "beforeP95Ms": [
+          9.553,
+          9.642,
+          14.306
+        ],
+        "afterP50Ms": [
+          8.397,
+          6.535,
+          9.851
+        ],
+        "afterP95Ms": [
+          9.394,
+          8.746,
+          14.778
+        ]
+      },
+      {
+        "name": "read-hot 4 MiB (FastCDC CAS)",
+        "samplesPerRun": 8,
+        "beforeP50Ms": [
+          1.212,
+          0.76,
+          0.673
+        ],
+        "beforeP95Ms": [
+          1.831,
+          1.081,
+          1.09
+        ],
+        "afterP50Ms": [
+          0.524,
+          0.609,
+          0.894
+        ],
+        "afterP95Ms": [
+          0.56,
+          0.833,
+          1.719
+        ]
+      },
+      {
+        "name": "pread 4 KiB from middle of 4 MiB CAS file",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          0.123,
+          0.116,
+          0.136
+        ],
+        "beforeP95Ms": [
+          0.304,
+          0.215,
+          0.313
+        ],
+        "afterP50Ms": [
+          0.055,
+          0.055,
+          0.054
+        ],
+        "afterP95Ms": [
+          0.069,
+          0.089,
+          0.123
+        ]
+      },
+      {
+        "name": "O(1) CoW fork (10 MiB workspace x 100 agents)",
+        "samplesPerRun": 100,
+        "beforeP50Ms": [
+          0.057,
+          0.049,
+          0.052
+        ],
+        "beforeP95Ms": [
+          0.256,
+          0.097,
+          0.1
+        ],
+        "afterP50Ms": [
+          0.023,
+          0.024,
+          0.024
+        ],
+        "afterP95Ms": [
+          0.047,
+          0.08,
+          0.052
+        ]
+      },
+      {
+        "name": "O(1) snapshot",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          0.024,
+          0.022,
+          0.022
+        ],
+        "beforeP95Ms": [
+          0.037,
+          0.039,
+          0.027
+        ],
+        "afterP50Ms": [
+          0.009,
+          0.009,
+          0.009
+        ],
+        "afterP95Ms": [
+          0.014,
+          0.051,
+          0.018
+        ]
+      },
+      {
+        "name": "find **/*.ts (200 files)",
+        "samplesPerRun": 50,
+        "beforeP50Ms": [
+          4.538,
+          5.024,
+          4.771
+        ],
+        "beforeP95Ms": [
+          8.326,
+          8.831,
+          11.805
+        ],
+        "afterP50Ms": [
+          1.633,
+          1.828,
+          1.748
+        ],
+        "afterP95Ms": [
+          2.103,
+          3.811,
+          2.509
+        ]
+      },
+      {
+        "name": "grep regex across 200 files",
+        "samplesPerRun": 30,
+        "beforeP50Ms": [
+          27.366,
+          25.63,
+          28.943
+        ],
+        "beforeP95Ms": [
+          33.683,
+          33.155,
+          50.077
+        ],
+        "afterP50Ms": [
+          6.626,
+          7.124,
+          8.41
+        ],
+        "afterP95Ms": [
+          7.298,
+          9.621,
+          10.902
+        ]
+      },
+      {
+        "name": "MCP JSON-RPC tools/call (fs_read)",
+        "samplesPerRun": 300,
+        "beforeP50Ms": [
+          0.1,
+          0.097,
+          0.099
+        ],
+        "beforeP95Ms": [
+          0.229,
+          0.154,
+          0.225
+        ],
+        "afterP50Ms": [
+          0.024,
+          0.027,
+          0.026
+        ],
+        "afterP95Ms": [
+          0.033,
+          0.088,
+          0.054
+        ]
+      }
+    ],
+    "scale": [
+      {
+        "name": "stat (10000 entries)",
+        "samplesPerRun": 2000,
+        "beforeP50Ms": [
+          0.123,
+          0.127,
+          0.121
+        ],
+        "beforeP95Ms": [
+          0.207,
+          0.232,
+          0.202
+        ],
+        "afterP50Ms": [
+          0.038,
+          0.041,
+          0.038
+        ],
+        "afterP95Ms": [
+          0.049,
+          0.207,
+          0.076
+        ]
+      },
+      {
+        "name": "readFile 512 B (10000 entries)",
+        "samplesPerRun": 500,
+        "beforeP50Ms": [
+          0.117,
+          0.126,
+          0.124
+        ],
+        "beforeP95Ms": [
+          0.146,
+          0.213,
+          0.243
+        ],
+        "afterP50Ms": [
+          0.038,
+          0.043,
+          0.044
+        ],
+        "afterP95Ms": [
+          0.045,
+          0.169,
+          0.19
+        ]
+      },
+      {
+        "name": "readdir (dir with 1000 entries)",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          21.42,
+          21.857,
+          23.414
+        ],
+        "beforeP95Ms": [
+          29.635,
+          30.519,
+          34.959
+        ],
+        "afterP50Ms": [
+          8.206,
+          9.499,
+          8.977
+        ],
+        "afterP95Ms": [
+          9.617,
+          15.279,
+          11.678
+        ]
+      },
+      {
+        "name": "create new file (10000 entries)",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          0.457,
+          0.417,
+          0.464
+        ],
+        "beforeP95Ms": [
+          0.747,
+          0.741,
+          1.849
+        ],
+        "afterP50Ms": [
+          0.175,
+          0.187,
+          0.192
+        ],
+        "afterP95Ms": [
+          0.309,
+          0.657,
+          0.573
+        ]
+      },
+      {
+        "name": "overwrite existing file (10000 entries)",
+        "samplesPerRun": 200,
+        "beforeP50Ms": [
+          0.376,
+          0.569,
+          0.381
+        ],
+        "beforeP95Ms": [
+          0.574,
+          1.475,
+          0.745
+        ],
+        "afterP50Ms": [
+          0.156,
+          0.18,
+          0.17
+        ],
+        "afterP95Ms": [
+          0.253,
+          0.715,
+          0.343
+        ]
+      },
+      {
+        "name": "stat (100000 seeded entries)",
+        "samplesPerRun": 2000,
+        "beforeP50Ms": [
+          0.129,
+          0.125,
+          0.127
+        ],
+        "beforeP95Ms": [
+          0.25,
+          0.241,
+          0.233
+        ],
+        "afterP50Ms": [
+          0.04,
+          0.042,
+          0.041
+        ],
+        "afterP95Ms": [
+          0.052,
+          0.107,
+          0.066
+        ]
+      },
+      {
+        "name": "readdir (1000 entries)",
+        "samplesPerRun": 50,
+        "beforeP50Ms": [
+          25.265,
+          31.707,
+          30.16
+        ],
+        "beforeP95Ms": [
+          44.592,
+          58.27,
+          52.703
+        ],
+        "afterP50Ms": [
+          10.827,
+          12.895,
+          12.721
+        ],
+        "afterP95Ms": [
+          13.059,
+          18.102,
+          15.068
+        ]
+      },
+      {
+        "name": "create new file (100000 seeded entries)",
+        "samplesPerRun": 100,
+        "beforeP50Ms": [
+          0.284,
+          0.338,
+          0.293
+        ],
+        "beforeP95Ms": [
+          0.538,
+          0.658,
+          0.602
+        ],
+        "afterP50Ms": [
+          0.151,
+          0.17,
+          0.161
+        ],
+        "afterP95Ms": [
+          0.258,
+          0.411,
+          0.326
+        ]
+      }
+    ]
+  },
+  "environment": {
+    "node": "v24.22.0",
+    "os": "darwin 27.2.0",
+    "cpu": "Apple M1 Pro",
+    "cores": 10,
+    "ramGiB": 16
+  },
+  "timestamps": {
+    "local": {
+      "before": [
+        "2026-12-14T13:01:57.128Z",
+        "2026-12-14T13:08:15.718Z",
+        "2026-12-14T13:08:45.260Z"
+      ],
+      "after": [
+        "2026-12-14T13:04:40.825Z",
+        "2026-12-14T13:08:31.174Z",
+        "2026-12-14T13:09:01.303Z"
+      ]
+    },
+    "scale": {
+      "before": [
+        "2026-12-14T13:02:09.985Z",
+        "2026-12-14T13:08:28.691Z",
+        "2026-12-14T13:08:58.814Z"
+      ],
+      "after": [
+        "2026-12-14T13:04:46.440Z",
+        "2026-12-14T13:08:39.182Z",
+        "2026-12-14T13:09:07.292Z"
+      ]
+    }
+  },
+  "scaleConfiguration": {
+    "sizes": [
+      10000
+    ],
+    "bulkEntries": 100000,
+    "contentBytes": 512
+  }
+}
