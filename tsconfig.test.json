@@ -1,0 +1,26 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "allowImportingTsExtensions": true,
+    "types": [
+      "node"
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "@mcpfs/core": [
+        "packages/core/src/index.ts"
+      ],
+      "@mcpfs/sdk": [
+        "packages/sdk/src/index.ts"
+      ]
+    }
+  },
+  "include": [
+    "packages/core/test/**/*.ts",
+    "packages/sdk/test/**/*.ts",
+    "vitest.config.ts"
+  ]
+}
