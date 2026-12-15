@@ -63,6 +63,7 @@ export function formatMode(mode: number): string {
 
 export type PosixCode =
   | "ENOENT"
+  | "EIO"
   | "EEXIST"
   | "ENOTDIR"
   | "EISDIR"
@@ -79,6 +80,7 @@ export type PosixCode =
 
 export const POSIX_ERRNO: Record<PosixCode, number> = {
   ENOENT: 2,
+  EIO: 5,
   EBADF: 9,
   EAGAIN: 11,
   EACCES: 13,
@@ -96,6 +98,7 @@ export const POSIX_ERRNO: Record<PosixCode, number> = {
 
 export const POSIX_HTTP_STATUS: Record<PosixCode, number> = {
   ENOENT: 404,
+  EIO: 500,
   EBADF: 400,
   EAGAIN: 409,
   EACCES: 403,

@@ -1,0 +1,1 @@
+**Fixed:** Reads now fail with the new `EIO` error when a file's stored data is incomplete (missing or truncated chunk, a manifest with gaps, or inline bytes that do not match the size) instead of returning zeros for the missing bytes. `restoreVersion` of a version whose content gc reclaimed now fails instead of saving zeros as a new version.
