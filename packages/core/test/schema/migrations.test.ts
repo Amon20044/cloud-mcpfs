@@ -102,13 +102,13 @@ async function legacyDatabase() {
 describe("schema versions and migrations", () => {
   it("creates a new database at the current version with constraints and foreign keys", () => {
     const { vfs, db } = createTestEngine();
-    expect(SCHEMA_VERSION).toBe(3);
-    expect(vfs.schemaMigration).toEqual({ from: 0, to: 3, applied: [], droppedOrphans: {} });
-    expect(schemaVersionOf(new NodeSqliteAdapter(db))).toBe(3);
+    expect(SCHEMA_VERSION).toBe(4);
+    expect(vfs.schemaMigration).toEqual({ from: 0, to: 4, applied: [], droppedOrphans: {} });
+    expect(schemaVersionOf(new NodeSqliteAdapter(db))).toBe(4);
 
     const fk = db.prepare("SELECT \"table\", on_delete FROM pragma_foreign_key_list('inode_revs')").all();
     expect(fk).toEqual([{ table: "branches", on_delete: "CASCADE" }]);
-    expect(indexNames(db)).toEqual(["idx_file_manifests_chunk", "idx_idempotency_keys_branch", "idx_trash_branch"]);
+    expect(indexNames(db)).toEqual(["idx_file_manifests_chunk", "idx_idempotency_keys_branch", "idx_merges_pair", "idx_trash_branch"]);
   });
 
   it.each([
@@ -124,6 +124,7 @@ describe("schema versions and migrations", () => {
     ["an empty chunk", "INSERT INTO file_manifests (content_hash, ord, chunk_hash, offset_bytes, length_bytes) VALUES ('h', 0, 'c', 0, 0)"],
     ["a branch whose head is behind its base", "INSERT INTO branches (name, parent_id, base_seq, head_seq, created_at, created_by) VALUES ('bad', 1, 10, 5, 0, 'me')"],
     ["a snapshot of a missing branch", "INSERT INTO snapshots (name, branch_id, seq, created_at, created_by) VALUES ('s', 77, 1, 0, 'me')"],
+    ["a merge of a branch into itself", "INSERT INTO merges (source_branch_id, target_branch_id, source_seq, target_seq, created_at, created_by) VALUES (1, 1, 1, 1, 0, 'me')"],
   ])("rejects %s", (_label, statement) => {
     const { db } = createTestEngine();
     expect(() => db.exec(statement)).toThrow(/constraint failed/i);
@@ -136,8 +137,12 @@ describe("schema versions and migrations", () => {
     const vfs = openEngine(db, blobs);
     expect(vfs.schemaMigration).toEqual({
       from: 1,
-      to: 3,
-      applied: ["0002_constraints_foreign_keys_drop_duplicate_indexes", "0003_idempotency_request_hash_and_seq"],
+      to: 4,
+      applied: [
+        "0002_constraints_foreign_keys_drop_duplicate_indexes",
+        "0003_idempotency_request_hash_and_seq",
+        "0004_merge_history",
+      ],
       droppedOrphans: { xattrs: 1, trash_entries: 1 },
     });
 
@@ -149,7 +154,7 @@ describe("schema versions and migrations", () => {
     expect(vfs.listTrash().map((t) => t.originalPath)).toEqual(["/tmp/old.txt"]);
 
     expect(tableNames(db).filter((t) => t.endsWith("__v1"))).toEqual([]);
-    expect(indexNames(db)).toEqual(["idx_file_manifests_chunk", "idx_idempotency_keys_branch", "idx_trash_branch"]);
+    expect(indexNames(db)).toEqual(["idx_file_manifests_chunk", "idx_idempotency_keys_branch", "idx_merges_pair", "idx_trash_branch"]);
     expect(db.prepare("SELECT on_delete FROM pragma_foreign_key_list('xattrs')").all()).toEqual([{ on_delete: "CASCADE" }]);
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -163,6 +168,10 @@ describe("schema versions and migrations", () => {
     // Writes keep working on the upgraded schema.
     await vfs.writeFile("/notes/small.md", "changed after upgrade", { idempotencyKey: "after-upgrade" });
     expect(new TextDecoder().decode(await vfs.readFile("/notes/small.md"))).toBe("changed after upgrade");
+
+    // Migration 4 records merges, so a second merge starts from the first one.
+    expect((await vfs.merge("feature", "main")).ok).toBe(true);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM merges").get()).toEqual({ n: 1 });
   });
 
   it("stops the upgrade and leaves a version 1 database untouched when a row breaks a rule", async () => {

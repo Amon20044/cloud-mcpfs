@@ -2508,6 +2508,7 @@ export class LinuxVfsEngine {
       for (const table of ["locks", "xattrs", "trash_entries", "dentry_revs", "inode_revs"]) {
         this.sql.run(`DELETE FROM ${table} WHERE branch_id = ?`, b.id);
       }
+      this.sql.run("DELETE FROM merges WHERE source_branch_id = ? OR target_branch_id = ?", b.id, b.id);
       this.sql.run("DELETE FROM branches WHERE id = ?", b.id);
       // A key used on this branch must not replay a result from a branch that no longer exists
       // when a new branch takes the same name.
@@ -2680,6 +2681,14 @@ export class LinuxVfsEngine {
         branch.name,
         snap.seq,
         snap.created_at,
+      );
+      // A merge the restore rewound no longer counts as the starting point of the next one.
+      this.sql.run(
+        "DELETE FROM merges WHERE (target_branch_id = ? AND target_seq > ?) OR (source_branch_id = ? AND source_seq > ?)",
+        bid,
+        snap.seq,
+        bid,
+        snap.seq,
       );
       this.audit(actor, branch.name, "restore", "/", `${snapshotName}@${snap.seq}`);
     });
@@ -2903,6 +2912,19 @@ export class LinuxVfsEngine {
   /**
    * Three-way path-level merge from `sourceBranch` into `targetBranch`.
    * Reports structured conflicts instead of guessing unless `strategy` is specified.
+   *
+   * - One transaction: the plan is made and applied against the target as it is at that
+   *   moment, so a write that lands on the target meanwhile is either merged against or
+   *   waits; a failure part-way leaves the target untouched.
+   * - A file's extended attributes and permission bits are part of what is compared and
+   *   carried over, not only its bytes.
+   * - The base is the fork point the first time. After that it is the source as of the last
+   *   merge between the two branches (in either direction), so a change merged once is not
+   *   reported as a conflict on the next merge.
+   * - Removing a directory in which the target added files is a conflict, not a silent
+   *   recursive delete.
+   * - Content is shared, not copied: the target's new revisions point at the same inline
+   *   bytes or stored chunks as the source.
    */
   async merge(
     sourceBranch: string,
@@ -2912,99 +2934,286 @@ export class LinuxVfsEngine {
     const actor = opts?.actor ?? DEFAULT_ACTOR;
     assertAccess(actor, "read", { branch: sourceBranch, syscall: "merge" });
     assertAccess(actor, "write", { branch: targetBranch, syscall: "merge" });
-
-    const src = this.getBranch(sourceBranch);
-    const tgt = this.getBranch(targetBranch);
     const strategy = opts?.strategy ?? "abort";
-
-    // Find lowest common ancestor (LCA)
-    const srcChain = this.branchChain(src);
-    const tgtChain = this.branchChain(tgt);
-    const tgtSet = new Map(tgtChain.map((s) => [s.branchId, s.maxSeq]));
-    let lcaSlice: BranchSlice | null = null;
-    for (const s of srcChain) {
-      const tgtSeq = tgtSet.get(s.branchId);
-      if (tgtSeq !== undefined) {
-        lcaSlice = { branchId: s.branchId, maxSeq: Math.min(s.maxSeq, tgtSeq) };
-        break;
-      }
+    if (this.getBranch(sourceBranch).id === this.getBranch(targetBranch).id) {
+      throw new PosixError("EINVAL", "cannot merge a branch into itself", { syscall: "merge" });
     }
-    const baseMap = lcaSlice
-      ? this.snapshotTreeMap(this.branchChain(this.getBranchById(lcaSlice.branchId), lcaSlice.maxSeq))
-      : new Map<string, InodeRow>();
-    const srcMap = this.snapshotTreeMap(srcChain);
-    const tgtMap = this.snapshotTreeMap(tgtChain);
+    const treeBefore = this.searchIndex ? this.snapshotTreeMap(this.branchChain(this.getBranch(targetBranch))) : null;
 
-    const allPaths = new Set([...baseMap.keys(), ...srcMap.keys(), ...tgtMap.keys()]);
-    const conflicts: MergeConflict[] = [];
-    const actions: { path: string; op: "apply" | "delete"; inode?: InodeRow }[] = [];
+    let lastSeq = 0;
+    const result = this.sql.transaction((): MergeResult => {
+      const src = this.getBranch(sourceBranch);
+      const tgt = this.getBranch(targetBranch);
+      const srcChain = this.branchChain(src);
+      const tgtChain = this.branchChain(tgt);
+      const baseChain = this.mergeBaseChain(src, tgt, srcChain, tgtChain);
 
-    const sigOf = (r?: InodeRow) =>
-      !r ? null : isDir(r.mode) ? "dir" : isSymlink(r.mode) ? `lnk:${r.symlink_tgt}` : `file:${r.content_hash}`;
+      const side = (chain: BranchSlice[] | null) => {
+        const tree = chain ? this.snapshotTreeMap(chain) : new Map<string, InodeRow>();
+        const xattrs = chain ? this.xattrMapAt(chain) : new Map<number, Map<string, string>>();
+        return { tree, xattrs };
+      };
+      const base = side(baseChain);
+      const source = side(srcChain);
+      const target = side(tgtChain);
+      const sig = (s: ReturnType<typeof side>, path: string): string | null => {
+        const r = s.tree.get(path);
+        if (!r) return null;
+        const kind = isDir(r.mode) ? "dir" : isSymlink(r.mode) ? `lnk:${r.symlink_tgt}` : `file:${r.content_hash}`;
+        const attrs = [...(s.xattrs.get(r.ino) ?? new Map<string, string>()).entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+        return `${kind}|${(r.mode & 0o7777).toString(8)}|${JSON.stringify(attrs)}`;
+      };
 
-    for (const path of [...allPaths].sort()) {
-      const b = baseMap.get(path);
-      const s = srcMap.get(path);
-      const t = tgtMap.get(path);
-      const bSig = sigOf(b);
-      const sSig = sigOf(s);
-      const tSig = sigOf(t);
+      const conflicts: MergeConflict[] = [];
+      const take = new Set<string>(); // paths whose source state the target takes
+      const allPaths = new Set([...base.tree.keys(), ...source.tree.keys(), ...target.tree.keys()]);
+      const sorted = [...allPaths].sort();
+      for (const path of sorted) {
+        const bSig = sig(base, path);
+        const sSig = sig(source, path);
+        const tSig = sig(target, path);
+        if (sSig === bSig || sSig === tSig) continue;
+        if (tSig === bSig) take.add(path);
+        else if (strategy === "theirs") take.add(path);
+        else if (strategy === "abort") conflicts.push(this.mergeConflict(path, base.tree, source.tree, target.tree));
+      }
 
-      if (sSig === bSig) continue; // unchanged in source
-      if (sSig === tSig) continue; // both converged to identical content
-
-      if (tSig === bSig) {
-        // Changed ONLY in source -> safe fast-apply
-        if (s) actions.push({ path, op: "apply", inode: s });
-        else actions.push({ path, op: "delete" });
-      } else {
-        // Both modified differently -> 3-way conflict!
-        if (strategy === "ours") continue;
+      // A directory the target loses must not take along anything the target still keeps.
+      const losesDir = (path: string) => {
+        const t = target.tree.get(path);
+        const s = source.tree.get(path);
+        return !!t && isDir(t.mode) && (!s || !isDir(s.mode));
+      };
+      for (const path of [...take]) {
+        if (!losesDir(path)) continue;
+        const kept = sorted.filter((p) => p.startsWith(`${path}/`) && target.tree.has(p) && !take.has(p));
+        if (kept.length === 0) continue;
         if (strategy === "theirs") {
-          if (s) actions.push({ path, op: "apply", inode: s });
-          else actions.push({ path, op: "delete" });
+          for (const p of kept) take.add(p);
+        } else if (strategy === "ours") {
+          take.delete(path);
+          for (const p of sorted) if (p.startsWith(`${path}/`)) take.delete(p);
         } else {
-          conflicts.push({
-            path,
-            baseHash: b?.content_hash ?? null,
-            sourceHash: s?.content_hash ?? null,
-            targetHash: t?.content_hash ?? null,
-          });
+          take.delete(path);
+          conflicts.push(this.mergeConflict(path, base.tree, source.tree, target.tree));
         }
       }
-    }
+      if (conflicts.length > 0) {
+        conflicts.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        return { ok: false, source: sourceBranch, target: targetBranch, applied: 0, conflicts };
+      }
 
-    if (conflicts.length > 0) {
-      return { ok: false, source: sourceBranch, target: targetBranch, applied: 0, conflicts };
-    }
+      const paths = [...take];
+      for (const path of paths) {
+        assertAccess(actor, "write", { path, branch: targetBranch, syscall: "merge" });
+        this.checkWriteLock(tgt.id, path, actor);
+      }
+      // Removals deepest first, so a directory is empty when it goes; then additions and
+      // updates shallowest first, so a parent exists before its children.
+      const removals = paths.filter((p) => !source.tree.has(p)).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+      const updates = paths.filter((p) => source.tree.has(p)).sort();
+      for (const path of removals) lastSeq = this.mergeRemove(tgt.id, path, actor);
+      for (const path of updates) {
+        const s = source.tree.get(path)!;
+        lastSeq = this.mergePut(tgt.id, path, s, source.xattrs.get(s.ino) ?? new Map(), actor);
+      }
 
-    // Apply all non-conflicting actions onto targetBranch
-    let applied = 0;
-    for (const act of actions) {
-      if (act.op === "delete") {
-        this.rm(act.path, { branch: targetBranch, recursive: true, force: true, actor });
-        applied++;
-      } else if (act.inode) {
-        if (isDir(act.inode.mode)) {
-          this.mkdir(act.path, { branch: targetBranch, recursive: true, mode: act.inode.mode, actor });
-          applied++;
-        } else if (isSymlink(act.inode.mode)) {
-          this.rm(act.path, { branch: targetBranch, force: true, actor });
-          this.symlink(act.inode.symlink_tgt ?? "", act.path, { branch: targetBranch, actor });
-          applied++;
-        } else {
-          // O(1) CoW metadata apply sharing immutable inline/CAS data!
-          const bytes = await this.materializeInode(act.inode);
-          await this.writeFile(act.path, bytes, { branch: targetBranch, createParents: true, mode: act.inode.mode, actor });
-          applied++;
-        }
+      const ts = this.now();
+      this.sql.run(
+        `INSERT INTO merges (source_branch_id, target_branch_id, source_seq, target_seq, created_at, created_by)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        src.id,
+        tgt.id,
+        src.head_seq,
+        lastSeq || tgt.head_seq,
+        ts,
+        actor.agent,
+      );
+      this.audit(actor, targetBranch, "merge", "/", `from ${sourceBranch} (${paths.length} changes)`);
+      return { ok: true, source: sourceBranch, target: targetBranch, applied: paths.length, conflicts: [] };
+    });
+
+    if (result.ok) {
+      this.emitWatch(lastSeq || (this.headSeqOf(targetBranch) ?? 0), targetBranch, "MERGE", "/", actor, sourceBranch);
+      if (treeBefore && result.applied > 0) {
+        void this.queueIndex((index) =>
+          this.reindexChanged(index, targetBranch, treeBefore, this.snapshotTreeMap(this.branchChain(this.getBranch(targetBranch)))),
+        );
+        await this.flushSearchIndex();
       }
     }
+    return result;
+  }
 
-    const headSeq = this.getBranch(targetBranch).head_seq;
-    this.audit(actor, targetBranch, "merge", "/", `from ${sourceBranch} (${applied} changes)`);
-    this.emitWatch(headSeq, targetBranch, "MERGE", "/", actor, sourceBranch);
-    return { ok: true, source: sourceBranch, target: targetBranch, applied, conflicts: [] };
+  /**
+   * Where a merge from `src` into `tgt` compares from: the source as of the newest merge
+   * between the two (whichever way it went), else their fork point, else nothing.
+   */
+  private mergeBaseChain(src: BranchRow, tgt: BranchRow, srcChain: BranchSlice[], tgtChain: BranchSlice[]): BranchSlice[] | null {
+    const last = this.sql.first<{ source_branch_id: number; source_seq: number }>(
+      `SELECT source_branch_id, source_seq FROM merges
+       WHERE (source_branch_id = ? AND target_branch_id = ?) OR (source_branch_id = ? AND target_branch_id = ?)
+       ORDER BY id DESC LIMIT 1`,
+      src.id,
+      tgt.id,
+      tgt.id,
+      src.id,
+    );
+    if (last) return this.branchChain(last.source_branch_id === src.id ? src : tgt, last.source_seq);
+    const tgtSeqs = new Map(tgtChain.map((s) => [s.branchId, s.maxSeq]));
+    for (const s of srcChain) {
+      const tgtSeq = tgtSeqs.get(s.branchId);
+      if (tgtSeq !== undefined) return this.branchChain(this.getBranchById(s.branchId), Math.min(s.maxSeq, tgtSeq));
+    }
+    return null;
+  }
+
+  private mergeConflict(
+    path: string,
+    base: Map<string, InodeRow>,
+    source: Map<string, InodeRow>,
+    target: Map<string, InodeRow>,
+  ): MergeConflict {
+    return {
+      path,
+      baseHash: base.get(path)?.content_hash ?? null,
+      sourceHash: source.get(path)?.content_hash ?? null,
+      targetHash: target.get(path)?.content_hash ?? null,
+    };
+  }
+
+  /** Every live extended attribute on a chain, by inode. */
+  private xattrMapAt(chain: BranchSlice[]): Map<number, Map<string, string>> {
+    const seen = new Set<string>();
+    const out = new Map<number, Map<string, string>>();
+    for (const s of chain) {
+      const rows = this.sql.all<{ ino: number; name: string; value: string | null; deleted: number }>(
+        `SELECT x.ino, x.name, x.value, x.deleted
+         FROM xattrs x
+         JOIN (
+           SELECT ino, name, MAX(seq) AS max_seq
+           FROM xattrs
+           WHERE branch_id = ? AND seq <= ?
+           GROUP BY ino, name
+         ) latest ON latest.ino = x.ino AND latest.name = x.name AND latest.max_seq = x.seq
+         WHERE x.branch_id = ?`,
+        s.branchId,
+        s.maxSeq,
+        s.branchId,
+      );
+      for (const r of rows) {
+        const key = `${r.ino}\0${r.name}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (r.deleted || r.value === null) continue;
+        let attrs = out.get(r.ino);
+        if (!attrs) out.set(r.ino, (attrs = new Map()));
+        attrs.set(r.name, r.value);
+      }
+    }
+    return out;
+  }
+
+  /** Inside a merge: unlink `path` on the target. Returns the seq it committed at. */
+  private mergeRemove(branchId: number, path: string, actor: ActorContext): number {
+    const chain = this.branchChain(this.getBranchById(branchId));
+    const target = this.resolveAt(chain, path, { followLastSymlink: false, syscall: "merge" });
+    const seq = this.nextSeq();
+    const ts = this.now();
+    this.writeDentryRev(branchId, target.parentIno, target.name, seq, null, 1);
+    const links = isDir(target.inode.mode) ? 0 : Math.max(0, target.inode.nlink - 1);
+    this.writeInodeRev(branchId, seq, {
+      ...target.inode,
+      nlink: links,
+      deleted: links === 0 ? 1 : 0,
+      ctime_ms: ts,
+      version: target.inode.version + 1,
+    });
+    this.touchDirInTx(branchId, chain, target.parentIno, seq, ts);
+    this.bumpHeadSeq(branchId, seq);
+    return seq;
+  }
+
+  /**
+   * Inside a merge: make `path` on the target what `from` is on the source, sharing its
+   * content, with exactly the extended attributes in `attrs`. Returns the seq it committed at.
+   */
+  private mergePut(branchId: number, path: string, from: InodeRow, attrs: Map<string, string>, actor: ActorContext): number {
+    this.ensureParentsInTx(branchId, dirname(path), actor);
+    const chain = this.branchChain(this.getBranchById(branchId));
+    const parent = this.resolveAt(chain, dirname(path), { followLastSymlink: true, syscall: "merge" });
+    const name = basename(path);
+    const existingIno = this.readDentryAt(chain, parent.ino, name);
+    const existing = existingIno === null ? null : this.readInodeAt(chain, existingIno);
+    const seq = this.nextSeq();
+    const ts = this.now();
+    const content = {
+      mode: from.mode,
+      size: from.size,
+      content_hash: from.content_hash,
+      storage: from.storage,
+      inline_data: from.inline_data,
+      symlink_tgt: from.symlink_tgt,
+      chunk_count: from.chunk_count,
+      atime_ms: from.atime_ms,
+      mtime_ms: from.mtime_ms,
+      ctime_ms: ts,
+    };
+
+    let ino: number;
+    let currentAttrs = new Map<string, string>();
+    if (existing && existingIno !== null && fileTypeOf(existing.mode) === fileTypeOf(from.mode)) {
+      ino = existingIno;
+      this.writeInodeRev(branchId, seq, { ...existing, ...content, version: existing.version + 1 });
+      currentAttrs = this.xattrMapAt(chain).get(ino) ?? currentAttrs;
+    } else {
+      if (existing && existingIno !== null) {
+        // Replaced by a different kind of node (a file where a directory was, or the reverse).
+        this.writeInodeRev(branchId, seq, { ...existing, nlink: 0, deleted: 1, ctime_ms: ts, version: existing.version + 1 });
+      }
+      ino = this.nextIno();
+      this.writeInodeRev(branchId, seq, {
+        ...content,
+        ino,
+        deleted: 0,
+        uid: from.uid,
+        gid: from.gid,
+        nlink: isDir(from.mode) ? 2 : 1,
+        version: 1,
+      });
+      this.writeDentryRev(branchId, parent.ino, name, seq, ino, 0);
+      this.touchDirInTx(branchId, chain, parent.ino, seq, ts);
+    }
+    for (const [attr, value] of attrs) {
+      if (currentAttrs.get(attr) === value) continue;
+      this.sql.run(
+        "INSERT INTO xattrs (branch_id, ino, name, seq, value, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+        branchId,
+        ino,
+        attr,
+        seq,
+        value,
+      );
+    }
+    for (const attr of currentAttrs.keys()) {
+      if (attrs.has(attr)) continue;
+      this.sql.run(
+        "INSERT INTO xattrs (branch_id, ino, name, seq, value, deleted) VALUES (?, ?, ?, ?, NULL, 1)",
+        branchId,
+        ino,
+        attr,
+        seq,
+      );
+    }
+    this.bumpHeadSeq(branchId, seq);
+    return seq;
+  }
+
+  /** Record that a directory's entries changed at `seq`. */
+  private touchDirInTx(branchId: number, chain: BranchSlice[], dirIno: number, seq: number, ts: number): void {
+    const dir = this.readInodeAt(chain, dirIno);
+    if (!dir) return;
+    this.writeInodeRev(branchId, seq, { ...dir, mtime_ms: ts, ctime_ms: ts, version: dir.version + 1 });
   }
 
   /* ==================== Advisory Locks (flock), Audit, Stats & Deferred GC ==================== */

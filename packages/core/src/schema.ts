@@ -110,6 +110,20 @@ CREATE TABLE IF NOT EXISTS snapshots (
   created_by  TEXT NOT NULL
 );
 
+-- Completed merges. The next merge between the same two branches (either way) starts from
+-- the source as it was merged here, so changes merged once are not seen as conflicts again.
+CREATE TABLE IF NOT EXISTS merges (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_branch_id  INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  target_branch_id  INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  source_seq        INTEGER NOT NULL CHECK (source_seq >= 0),
+  target_seq        INTEGER NOT NULL CHECK (target_seq >= 0),
+  created_at        INTEGER NOT NULL,
+  created_by        TEXT NOT NULL,
+  CHECK (source_branch_id != target_branch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_merges_pair ON merges(target_branch_id, source_branch_id);
+
 -- Advisory POSIX locks (flock-style shared/exclusive with TTL lease)
 CREATE TABLE IF NOT EXISTS locks (
   branch_id    INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
