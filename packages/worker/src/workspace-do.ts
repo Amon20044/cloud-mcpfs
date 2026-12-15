@@ -4,8 +4,7 @@ import {
   AgentMemory,
   D1SearchIndexAdapter,
   DurableObjectSqlAdapter,
-  envNum,
-  parseBlobScope,
+  configFromEnv,
   handleMcpMessage,
   jsonRpcParseError,
   LinuxVfsEngine,
@@ -46,6 +45,12 @@ export interface WorkerEnv {
   HOT_CACHE_BYTES?: string;
   SEARCH_CONCURRENCY?: string;
   MEMORY_ROOT_DIR?: string;
+  MAX_SYMLINK_DEPTH?: string;
+  LOCK_TTL_MS?: string;
+  MAX_LOCK_TTL_MS?: string;
+  GC_GRACE_MS?: string;
+  MAX_INDEX_BYTES?: string;
+  // Every config variable is read by configFromEnv in @mcpfs/core (see MCPFS_ENV_VARS).
 }
 
 /**
@@ -68,20 +73,7 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
         sql,
         blobs,
         searchIndex,
-        config: {
-          defaultBranch: this.env.DEFAULT_BRANCH || "main",
-          tenantId,
-          blobKeyPrefix: this.env.BLOB_KEY_PREFIX || "tenants",
-          blobScope: parseBlobScope(this.env.BLOB_SCOPE),
-          maxForkDepth: envNum(this.env.MAX_FORK_DEPTH, 256),
-          inlineThresholdBytes: envNum(this.env.INLINE_THRESHOLD_BYTES, 16 * 1024),
-          cdcMinSize: envNum(this.env.CDC_MIN_BYTES, 32 * 1024),
-          cdcAvgSize: envNum(this.env.CDC_AVG_BYTES, 64 * 1024),
-          cdcMaxSize: envNum(this.env.CDC_MAX_BYTES, 256 * 1024),
-          hotCacheMaxBytes: envNum(this.env.HOT_CACHE_BYTES, 8 * 1024 * 1024),
-          maxSearchConcurrency: envNum(this.env.SEARCH_CONCURRENCY, 8),
-          memory: this.env.MEMORY_ROOT_DIR ? { rootDir: this.env.MEMORY_ROOT_DIR } : undefined,
-        },
+        config: { ...configFromEnv(this.env as unknown as Record<string, unknown>), tenantId },
         onWatch: (ev) => {
           this.broadcastWatch(ev);
           // Search index updates after a rename, copy, fork or restore finish after the response.

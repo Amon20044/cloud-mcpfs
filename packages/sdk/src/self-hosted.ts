@@ -3,8 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   AgentMemory,
-  envNum,
-  parseBlobScope,
+  configFromEnv,
   handleMcpMessage,
   handleMcpRequest,
   LinuxVfsEngine,
@@ -151,11 +150,20 @@ export function loadDotEnv(filePath = ".env"): Record<string, string> {
  * Uses built-in Node SQLite (`node:sqlite`) + SQLite FTS5 BM25 + your own R2 / S3 bucket
  * (or persistent local disk CAS when no R2/S3 env vars are set).
  */
+/** `overrides` wins field by field, including inside `memory`. */
+function mergeConfig(base: PartialMcpfsConfig, overrides: PartialMcpfsConfig | undefined): PartialMcpfsConfig {
+  if (!overrides) return base;
+  const memory = base.memory || overrides.memory ? { ...base.memory, ...overrides.memory } : undefined;
+  return { ...base, ...overrides, ...(memory ? { memory } : {}) };
+}
+
 export function createSelfHostedMcpfs(opts: SelfHostedMcpfsOptions = {}): SelfHostedMcpfs {
   const env = opts.env ?? process.env;
-  const workspaceId = opts.workspaceId ?? env.MCPFS_WORKSPACE ?? "default";
-  const tenantId = opts.tenantId ?? env.MCPFS_TENANT ?? "default";
-  const sqlitePath = opts.sqlitePath ?? env.MCPFS_SQLITE_PATH ?? "./.mcpfs/workspace.db";
+  // An empty variable (`MCPFS_TENANT=` in .env) means unset, as in configFromEnv.
+  const fromEnv = (name: string): string | undefined => env[name]?.trim() || undefined;
+  const workspaceId = opts.workspaceId ?? fromEnv("MCPFS_WORKSPACE") ?? "default";
+  const tenantId = opts.tenantId ?? fromEnv("MCPFS_TENANT") ?? "default";
+  const sqlitePath = opts.sqlitePath ?? fromEnv("MCPFS_SQLITE_PATH") ?? "./.mcpfs/workspace.db";
 
   if (sqlitePath !== ":memory:") {
     mkdirSync(dirname(resolve(sqlitePath)), { recursive: true });
@@ -189,7 +197,7 @@ export function createSelfHostedMcpfs(opts: SelfHostedMcpfsOptions = {}): SelfHo
     blobs = new MemoryBlobStore();
     blobBackend = "memory";
   } else {
-    blobs = new LocalFileBlobStore(opts.blobsDir ?? env.MCPFS_BLOBS_DIR ?? "./.mcpfs/blobs");
+    blobs = new LocalFileBlobStore(opts.blobsDir ?? fromEnv("MCPFS_BLOBS_DIR") ?? "./.mcpfs/blobs");
     blobBackend = "local-disk";
   }
 
@@ -199,21 +207,7 @@ export function createSelfHostedMcpfs(opts: SelfHostedMcpfsOptions = {}): SelfHo
     sql,
     blobs,
     searchIndex,
-    config: {
-      defaultBranch: env.MCPFS_BRANCH ?? env.DEFAULT_BRANCH ?? "main",
-      tenantId,
-      blobKeyPrefix: env.BLOB_KEY_PREFIX ?? "tenants",
-      blobScope: parseBlobScope(env.BLOB_SCOPE),
-      maxForkDepth: envNum(env.MAX_FORK_DEPTH, 256),
-      inlineThresholdBytes: envNum(env.INLINE_THRESHOLD_BYTES, 16 * 1024),
-      cdcMinSize: envNum(env.CDC_MIN_BYTES, 32 * 1024),
-      cdcAvgSize: envNum(env.CDC_AVG_BYTES, 64 * 1024),
-      cdcMaxSize: envNum(env.CDC_MAX_BYTES, 256 * 1024),
-      hotCacheMaxBytes: envNum(env.HOT_CACHE_BYTES, 8 * 1024 * 1024),
-      maxSearchConcurrency: envNum(env.SEARCH_CONCURRENCY, 8),
-      memory: env.MEMORY_ROOT_DIR ? { rootDir: env.MEMORY_ROOT_DIR } : undefined,
-      ...opts.config,
-    },
+    config: mergeConfig({ ...configFromEnv(env), tenantId }, opts.config),
   });
 
   const memory = new AgentMemory(vfs);
