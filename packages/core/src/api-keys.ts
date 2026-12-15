@@ -20,6 +20,11 @@ export interface ApiKeyEntry {
   allowedPrefixes?: string[];
   /** Optional branches this key may touch (see ActorContext.allowedBranches). */
   allowedBranches?: string[];
+  /**
+   * Tenant this key belongs to (multi-tenant servers such as the Worker). Unset means the
+   * server's default tenant; "*" lets the caller pick any tenant.
+   */
+  tenant?: string;
 }
 
 const SCOPES: readonly ApiScope[] = ["read", "write", "admin"];
@@ -37,6 +42,7 @@ function checkEntry(e: ApiKeyEntry): ApiKeyEntry {
     fail(`key '${e.name}' must be at least ${MIN_API_KEY_LENGTH} characters`);
   }
   if (!Array.isArray(e.scopes) || e.scopes.length === 0) fail(`key '${e.name}' needs at least one scope`);
+  if (e.tenant !== undefined && (typeof e.tenant !== "string" || !e.tenant)) fail(`key '${e.name}' has an empty tenant`);
   for (const s of e.scopes) if (!SCOPES.includes(s)) fail(`key '${e.name}' has unknown scope '${s}'`);
   return {
     name: e.name,
@@ -44,6 +50,7 @@ function checkEntry(e: ApiKeyEntry): ApiKeyEntry {
     scopes: [...new Set(e.scopes)],
     ...(e.allowedPrefixes?.length ? { allowedPrefixes: [...e.allowedPrefixes] } : {}),
     ...(e.allowedBranches?.length ? { allowedBranches: [...e.allowedBranches] } : {}),
+    ...(e.tenant !== undefined ? { tenant: e.tenant } : {}),
   };
 }
 
@@ -147,11 +154,19 @@ export class ApiKeyAuthenticator {
    * `x-mcpfs-agent` header) is appended as `key/label` to tell agents apart.
    */
   async authenticate(authorization: string | null | undefined, agentLabel?: string | null): Promise<ActorContext | null> {
-    if (this.isOpen) return null;
     const match = /^Bearer\s+(.+)$/i.exec(authorization?.trim() ?? "");
     if (!match) return null;
+    return (await this.authenticateKey(match[1]!.trim(), agentLabel))?.actor ?? null;
+  }
+
+  /** Like `authenticate`, for a bare key; also returns the matched entry (for its tenant). */
+  async authenticateKey(
+    key: string | null | undefined,
+    agentLabel?: string | null,
+  ): Promise<{ entry: ApiKeyEntry; actor: ActorContext } | null> {
+    if (this.isOpen || !key) return null;
     this.digests ??= Promise.all(this.entries.map((e) => sha256(e.key)));
-    const [expected, got] = await Promise.all([this.digests, sha256(match[1]!.trim())]);
+    const [expected, got] = await Promise.all([this.digests, sha256(key)]);
     // Compare against every key, so the time taken doesn't depend on which one matched.
     let found: ApiKeyEntry | null = null;
     expected.forEach((d, i) => {
@@ -160,12 +175,13 @@ export class ApiKeyAuthenticator {
     if (!found) return null;
     const entry: ApiKeyEntry = found;
     const label = cleanAgentLabel(agentLabel);
-    return {
+    const actor: ActorContext = {
       agent: label ? `${entry.name}/${label}` : entry.name,
       scopes: [...entry.scopes],
       ...(entry.allowedPrefixes ? { allowedPrefixes: [...entry.allowedPrefixes] } : {}),
       ...(entry.allowedBranches ? { allowedBranches: [...entry.allowedBranches] } : {}),
     };
+    return { entry, actor };
   }
 }
 

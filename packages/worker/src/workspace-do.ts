@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { actorFromForwarded } from "./gateway.ts";
 import {
   AgentMemory,
   D1SearchIndexAdapter,
@@ -23,7 +24,14 @@ export interface WorkerEnv {
   MCPFS_R2: R2Bucket;
   /** Optional Cloudflare D1 database for L2 global FTS5 BM25 search across workspaces. */
   MCPFS_D1?: D1Database;
+  /** One key with every scope (named "default"). */
   MCPFS_API_KEY?: string;
+  /** Named keys with scopes, limits and tenant; see parseApiKeys in @mcpfs/core. */
+  MCPFS_API_KEYS?: string;
+  /** "1" allows running without keys, for local `wrangler dev` only. */
+  MCPFS_INSECURE_NO_AUTH?: string;
+  /** Comma-separated CORS origins; unset or "*" allows any origin. */
+  MCPFS_CORS_ORIGINS?: string;
   DEFAULT_TENANT?: string;
   DEFAULT_BRANCH?: string;
   BLOB_KEY_PREFIX?: string;
@@ -105,7 +113,8 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
       const url = new URL(request.url);
       const workspaceId = request.headers.get("x-mcpfs-workspace") ?? "default";
       const tenantId = request.headers.get("x-mcpfs-tenant") ?? this.env.DEFAULT_TENANT ?? "default";
-      const actor = parseActorHeader(request);
+      // Set by the Worker after it checked the API key (gateway.ts); callers can't reach the DO directly.
+      const actor = actorFromForwarded(request);
       const vfs = this.engine(workspaceId, tenantId);
 
       // 1. Live WebSocket watch (inotify)
@@ -700,21 +709,6 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
 
     return jsonResp({ error: `Not found: ${req.method} ${sub}` }, 404);
   }
-}
-
-function parseActorHeader(req: Request): ActorContext {
-  const agent = req.headers.get("x-mcpfs-agent") ?? "api-client";
-  const scopesRaw = req.headers.get("x-mcpfs-scopes");
-  const prefixesRaw = req.headers.get("x-mcpfs-prefixes");
-  const branchesRaw = req.headers.get("x-mcpfs-branches");
-  return {
-    agent,
-    scopes: scopesRaw
-      ? (scopesRaw.split(",").map((s) => s.trim()).filter(Boolean) as ("read" | "write" | "admin")[])
-      : ["read", "write", "admin"],
-    allowedPrefixes: prefixesRaw ? prefixesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
-    allowedBranches: branchesRaw ? branchesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
-  };
 }
 
 function jsonResp(data: unknown, status: number): Response {
