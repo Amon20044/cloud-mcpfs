@@ -424,3 +424,19 @@ export class S3HttpBlobStore implements BlobStore {
     }
   }
 }
+
+/* ==================== SQL helpers shared by every adapter ==================== */
+
+/**
+ * Most bound parameters one statement may carry on every supported host.
+ * Durable Object SQLite and D1 both cap a statement at 100; node:sqlite allows far more.
+ */
+export const SQL_MAX_PARAMS = 100;
+
+/** Split a list into consecutive batches of at most `size` items (for `IN (...)` lists). */
+export function batches<T>(items: readonly T[], size: number = SQL_MAX_PARAMS): T[][] {
+  if (size < 1) throw new RangeError("batch size must be at least 1");
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
