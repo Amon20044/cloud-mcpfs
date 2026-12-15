@@ -70,7 +70,9 @@ describe("MCP JSON-RPC 2.0 Protocol & Per-Agent RBAC", () => {
       },
       reader,
     );
-    expect(denied.error?.message).toContain("EACCES");
+    // ISS-16: a refused tool call is a result the model can read, not a protocol error.
+    expect(denied.error).toBeUndefined();
+    expect(denied.result).toMatchObject({ isError: true, structuredContent: { code: "EACCES" } });
 
     const jailed = { agent: "sandboxed-bot", scopes: ["read", "write"] as ("read" | "write")[], allowedPrefixes: ["/sandbox"] };
     const jailErr = await handleMcpRequest(
@@ -83,7 +85,7 @@ describe("MCP JSON-RPC 2.0 Protocol & Per-Agent RBAC", () => {
       },
       jailed,
     );
-    expect(jailErr.error?.message).toContain("EACCES");
+    expect(jailErr.result).toMatchObject({ isError: true, structuredContent: { code: "EACCES" } });
 
     expect(vfs.auditLog({ agent: "coder-agent" }).length).toBeGreaterThan(0);
   });
