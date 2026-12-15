@@ -1742,25 +1742,35 @@ export class LinuxVfsEngine {
 
   /* ==================== Linux Search Tools: find, glob, grep, tree ==================== */
 
+  /**
+   * Lists everything under a directory, depth first and in name order (the order `find`
+   * prints). Iterative, so a deep tree cannot overflow the stack. `maxDepth` counts
+   * directory levels below `dirPath`; with no limit it walks the whole tree. A
+   * directory is only expanded once, so damaged data with a cycle cannot loop forever.
+   */
   private walkAt(
     chain: BranchSlice[],
     dirPath: string,
     dirIno: number,
     out: { path: string; inode: InodeRow }[],
-    maxDepth = 64,
-    depth = 0,
+    maxDepth = Number.POSITIVE_INFINITY,
   ): void {
-    if (depth > maxDepth) return;
-    const entries = this.listDirEntriesAt(chain, dirIno);
-    const sortedNames = [...entries.keys()].sort();
-    for (const name of sortedNames) {
-      const childIno = entries.get(name)!;
-      const child = this.readInodeAt(chain, childIno);
+    const expanded = new Set<number>([dirIno]);
+    const pending: { path: string; ino: number; depth: number }[] = [];
+    const pushChildren = (path: string, ino: number, depth: number) => {
+      const entries = this.listDirEntriesAt(chain, ino);
+      const names = [...entries.keys()].sort().reverse();
+      for (const name of names) pending.push({ path: joinPath(path, name), ino: entries.get(name)!, depth });
+    };
+    pushChildren(dirPath, dirIno, 0);
+    while (pending.length > 0) {
+      const { path, ino, depth } = pending.pop()!;
+      const child = this.readInodeAt(chain, ino);
       if (!child) continue;
-      const p = joinPath(dirPath, name);
-      out.push({ path: p, inode: child });
-      if (isDir(child.mode)) {
-        this.walkAt(chain, p, childIno, out, maxDepth, depth + 1);
+      out.push({ path, inode: child });
+      if (isDir(child.mode) && depth + 1 <= maxDepth && !expanded.has(ino)) {
+        expanded.add(ino);
+        pushChildren(path, ino, depth + 1);
       }
     }
   }
@@ -1779,7 +1789,7 @@ export class LinuxVfsEngine {
       throw new PosixError("ENOTDIR", "not a directory", { path: norm, syscall: "find" });
     }
     const visited: { path: string; inode: InodeRow }[] = [];
-    this.walkAt(chain, norm, start.ino, visited, opts?.maxDepth ?? 64);
+    this.walkAt(chain, norm, start.ino, visited, opts?.maxDepth);
     const re = opts?.pattern ? globToRegExp(opts.pattern) : null;
 
     return visited
@@ -2205,11 +2215,82 @@ export class LinuxVfsEngine {
     return false;
   }
 
+  /**
+   * Every path visible at the end of `chain`, mapped to its inode. Used by diff, merge
+   * and statfs.
+   *
+   * Reads the newest dentry and inode revision of each slice in a few queries, applies
+   * the overlay rule reads use (the first slice that has a revision wins, tombstones
+   * included), then builds the paths from the root without recursion. There is no depth
+   * limit and no query per directory. The root itself is not in the map.
+   */
   private snapshotTreeMap(chain: BranchSlice[]): Map<string, InodeRow> {
-    const visited: { path: string; inode: InodeRow }[] = [];
-    this.walkAt(chain, "/", ROOT_INO, visited, 64);
+    const dentries = new Map<string, { parent: number; name: string; child: number | null }>();
+    const inodes = new Map<number, InodeRow | null>();
+    for (const s of chain) {
+      const dRows = this.sql.all<DentryRow>(
+        `SELECT d.parent_ino, d.name, d.child_ino, d.deleted
+         FROM dentry_revs d
+         JOIN (
+           SELECT parent_ino, name, MAX(seq) AS max_seq
+           FROM dentry_revs
+           WHERE branch_id = ? AND seq <= ?
+           GROUP BY parent_ino, name
+         ) latest ON latest.parent_ino = d.parent_ino AND latest.name = d.name AND latest.max_seq = d.seq
+         WHERE d.branch_id = ?`,
+        s.branchId,
+        s.maxSeq,
+        s.branchId,
+      );
+      for (const r of dRows) {
+        const key = `${r.parent_ino}/${r.name}`;
+        if (dentries.has(key)) continue;
+        dentries.set(key, { parent: r.parent_ino, name: r.name, child: r.deleted ? null : r.child_ino });
+      }
+      const iRows = this.sql.all<InodeRow>(
+        `SELECT r.*
+         FROM inode_revs r
+         JOIN (
+           SELECT ino, MAX(seq) AS max_seq
+           FROM inode_revs
+           WHERE branch_id = ? AND seq <= ?
+           GROUP BY ino
+         ) latest ON latest.ino = r.ino AND latest.max_seq = r.seq
+         WHERE r.branch_id = ?`,
+        s.branchId,
+        s.maxSeq,
+        s.branchId,
+      );
+      for (const r of iRows) {
+        if (inodes.has(r.ino)) continue;
+        inodes.set(r.ino, r.deleted ? null : r);
+      }
+    }
+
+    const children = new Map<number, { name: string; ino: number }[]>();
+    for (const d of dentries.values()) {
+      if (d.child === null) continue;
+      let list = children.get(d.parent);
+      if (!list) children.set(d.parent, (list = []));
+      list.push({ name: d.name, ino: d.child });
+    }
+
     const map = new Map<string, InodeRow>();
-    for (const v of visited) map.set(v.path, v.inode);
+    const expanded = new Set<number>([ROOT_INO]);
+    const pending: { path: string; ino: number }[] = [{ path: "/", ino: ROOT_INO }];
+    while (pending.length > 0) {
+      const dir = pending.pop()!;
+      for (const { name, ino } of children.get(dir.ino) ?? []) {
+        const inode = inodes.get(ino);
+        if (!inode) continue;
+        const path = joinPath(dir.path, name);
+        map.set(path, inode);
+        if (isDir(inode.mode) && !expanded.has(ino)) {
+          expanded.add(ino);
+          pending.push({ path, ino });
+        }
+      }
+    }
     return map;
   }
 
