@@ -28,6 +28,7 @@ import {
   type StatFs,
   type WatchEvent,
 } from "./posix.ts";
+import { countLines, countNewlines, joinLines, splitLines } from "./lines.ts";
 import { migrateSchema, type MigrationReport } from "./migrations.ts";
 import {
   executeLayeredSearch,
@@ -195,7 +196,10 @@ export interface CatResult {
 
 export interface WcResult {
   path: string;
+  /** Lines as `cat` counts them: a final line without a newline still counts. */
   lines: number;
+  /** Newline characters, which is what POSIX `wc -l` prints. */
+  newlines: number;
   words: number;
   bytes: number;
   chars: number;
@@ -2365,7 +2369,7 @@ export class LinuxVfsEngine {
       // Skip binary blobs (null byte in first 4 KiB)
       const probe = bytes.subarray(0, Math.min(bytes.byteLength, 4096));
       if (probe.includes(0)) continue;
-      const lines = UTF8_DEC.decode(bytes).split("\n");
+      const { lines } = splitLines(UTF8_DEC.decode(bytes));
       for (let ln = 0; ln < lines.length && matches.length < limit; ln++) {
         const line = lines[ln]!;
         regex.lastIndex = 0;
@@ -3592,14 +3596,12 @@ export class LinuxVfsEngine {
     const branch = opts?.branch ?? this.config.defaultBranch;
     const norm = normalizePath(rawPath);
     const text = await this.readText(norm, { branch, actor: opts?.actor });
-    const allLines = text === "" ? [] : text.split("\n");
+    const { lines: allLines, finalNewline } = splitLines(text);
     const totalLines = allLines.length;
     const start = Math.max(1, opts?.startLine ?? 1);
     const end = Math.min(totalLines, opts?.endLine ?? totalLines);
     const slice = totalLines === 0 || start > totalLines ? [] : allLines.slice(start - 1, end);
-    const content = opts?.numberLines
-      ? slice.map((line, i) => `${String(start + i).padStart(5)} | ${line}`).join("\n")
-      : slice.join("\n");
+    const content = sliceContent(slice, start, opts?.numberLines, finalNewline && end === totalLines);
     return {
       path: norm,
       branch,
@@ -3621,14 +3623,12 @@ export class LinuxVfsEngine {
     const branch = opts?.branch ?? this.config.defaultBranch;
     const norm = normalizePath(rawPath);
     const text = await this.readText(norm, { branch, actor: opts?.actor });
-    const allLines = text === "" ? [] : text.split("\n");
+    const { lines: allLines, finalNewline } = splitLines(text);
     const totalLines = allLines.length;
     const count = Math.max(1, lines);
     const start = Math.max(1, totalLines - count + 1);
     const slice = allLines.slice(start - 1);
-    const content = opts?.numberLines
-      ? slice.map((line, i) => `${String(start + i).padStart(5)} | ${line}`).join("\n")
-      : slice.join("\n");
+    const content = sliceContent(slice, start, opts?.numberLines, finalNewline);
     return { path: norm, branch, startLine: start, endLine: totalLines, totalLines, hasMore: false, content };
   }
 
@@ -3638,9 +3638,15 @@ export class LinuxVfsEngine {
     const norm = normalizePath(rawPath);
     const bytes = await this.readFile(norm, { branch, actor: opts?.actor });
     const text = UTF8_DEC.decode(bytes);
-    const lines = text === "" ? 0 : text.split("\n").length;
     const words = text.trim() === "" ? 0 : text.trim().split(/\s+/).length;
-    return { path: norm, lines, words, bytes: bytes.byteLength, chars: text.length };
+    return {
+      path: norm,
+      lines: countLines(text),
+      newlines: countNewlines(text),
+      words,
+      bytes: bytes.byteLength,
+      chars: [...text].length,
+    };
   }
 
   /** Replace exact 1-indexed line range `[startLine, endLine]` with `replacement` atomically. */
@@ -3650,14 +3656,13 @@ export class LinuxVfsEngine {
   ): Promise<{ stat: Stat; oldLineCount: number; newLineCount: number }> {
     const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
-    const repLines = opts.replacement === "" ? [] : opts.replacement.split("\n");
+    const repLines = splitLines(opts.replacement).lines;
     let removed = 0;
     return this.once(
       opts,
       { name: "editLines", branch, path: norm, request: [opts.startLine, opts.endLine, opts.replacement, opts.expectedVersion] },
       (claim) => this.updateFile(norm, "editLines", opts, { retry: false, allowMissing: false }, (bytes) => {
-      const text = UTF8_DEC.decode(bytes!);
-      const lines = text === "" ? [] : text.split("\n");
+      const { lines, finalNewline } = splitLines(UTF8_DEC.decode(bytes!));
       const s = Math.max(1, Math.floor(opts.startLine));
       const e = Math.min(lines.length, Math.floor(opts.endLine));
       if (s > lines.length + 1 || e < s - 1) {
@@ -3668,7 +3673,7 @@ export class LinuxVfsEngine {
       }
       removed = Math.max(0, e - s + 1);
       lines.splice(s - 1, removed, ...repLines);
-      return lines.join("\n");
+      return joinLines(lines, finalNewline);
     }, claim),
       (stat) => ({ stat, oldLineCount: removed, newLineCount: repLines.length }),
     );
@@ -3681,7 +3686,8 @@ export class LinuxVfsEngine {
   ): Promise<{ stat: Stat; insertedLines: number }> {
     const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
-    const add = opts.content.split("\n");
+    // "x\n" is the one line "x"; "" still inserts one empty line, as before.
+    const add = opts.content === "" ? [""] : splitLines(opts.content).lines;
     return this.once(
       opts,
       { name: "insertLines", branch, path: norm, request: [opts.afterLine, opts.content, opts.expectedVersion] },
@@ -3693,10 +3699,10 @@ export class LinuxVfsEngine {
           { retry: false, allowMissing: false },
           (bytes) => {
             const text = UTF8_DEC.decode(bytes!);
-            const lines = text === "" ? [] : text.split("\n");
+            const { lines, finalNewline } = splitLines(text);
             const at = Math.max(0, Math.min(lines.length, Math.floor(opts.afterLine)));
             lines.splice(at, 0, ...add);
-            return lines.join("\n");
+            return joinLines(lines, finalNewline);
           },
           claim,
         ),
@@ -3737,7 +3743,7 @@ export class LinuxVfsEngine {
       endLine: opts.endLine,
       actor: opts.actor,
     });
-    const copiedLines = slice.content === "" ? 0 : slice.content.split("\n").length;
+    const copiedLines = countLines(slice.content);
     const mode = opts.insertMode ?? "overwrite";
 
     if (mode === "overwrite") {
@@ -3820,7 +3826,7 @@ export class LinuxVfsEngine {
       if (truncated) return;
       const bytes = await this.readFile(f.path, { branch, actor });
       if (bytes.subarray(0, Math.min(bytes.byteLength, 4096)).includes(0)) return;
-      const lines = UTF8_DEC.decode(bytes).split("\n");
+      const { lines } = splitLines(UTF8_DEC.decode(bytes));
       for (let ln = 0; ln < lines.length; ln++) {
         if (matches.length >= maxMatches) {
           truncated = true;
@@ -4137,8 +4143,7 @@ export class LinuxVfsEngine {
             { branch: srcBranch, expectedVersion: opts.expectedVersion, actor: opts.actor },
             { retry: false, allowMissing: false },
             (bytes) => {
-              const text = UTF8_DEC.decode(bytes!);
-              const lines = text === "" ? [] : text.split("\n");
+              const { lines, finalNewline } = splitLines(UTF8_DEC.decode(bytes!));
               const s = Math.max(1, Math.floor(opts.startLine));
               const e = Math.min(lines.length, Math.floor(opts.endLine));
               if (s > lines.length || e < s) {
@@ -4158,7 +4163,7 @@ export class LinuxVfsEngine {
                 insertAt = 0;
               }
               lines.splice(Math.max(0, Math.min(lines.length, insertAt)), 0, ...extracted);
-              return lines.join("\n");
+              return joinLines(lines, finalNewline);
             },
             claim,
           );
@@ -4693,4 +4698,10 @@ export class LinuxVfsEngine {
       this.audit(actor, branchName, "removexattr", norm, name);
     });
   }
+}
+
+/** Text of a line slice for cat/head/tail; `final` adds the file's last newline when the slice ends there. */
+function sliceContent(slice: readonly string[], start: number, numberLines: boolean | undefined, final: boolean): string {
+  const body = numberLines ? slice.map((line, i) => `${String(start + i).padStart(5)} | ${line}`) : slice;
+  return joinLines(body, final);
 }
