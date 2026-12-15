@@ -1,0 +1,4 @@
+**Security:** `mcpfs serve` refuses to listen on a non-loopback host without an API key (set `MCPFS_INSECURE_NO_AUTH=1` to accept an open server). Keys are compared as SHA-256 digests in constant time.
+**Security:** The actor is named after the key, so a caller can no longer act as another agent through `x-mcpfs-agent` (the header is appended as `key/label`) or get past that agent's file lock. `/health` shows storage details only to authenticated callers.
+**Added:** `MCPFS_API_KEYS` for named keys with their own scopes (`ci:read+write:secret, viewer:read:secret2`, or a JSON array with `allowedPrefixes` and `allowedBranches`). `MCPFS_API_KEY` still works as a key named `default` with every scope. Keys shorter than 16 characters are rejected.
+**Added:** `ApiKeyAuthenticator`, `parseApiKeys`, `apiKeysFromEnv` and `checkServerAuth` in `@mcpfs/core` (re-exported from `@mcpfs/sdk/node`), Web Crypto only, so the Worker can use them too.

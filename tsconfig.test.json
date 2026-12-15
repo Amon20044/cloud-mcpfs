@@ -21,6 +21,7 @@
   "include": [
     "packages/core/test/**/*.ts",
     "packages/sdk/test/**/*.ts",
+    "packages/cli/test/**/*.ts",
     "vitest.config.ts"
   ]
 }
