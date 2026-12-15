@@ -96,7 +96,8 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_wc",
     category: "read",
-    description: "Count lines, words, bytes, and characters in a file (Linux wc).",
+    description:
+      "Count lines, words, bytes and characters in a file (Linux wc). lines counts a last line without a newline too; newlines is what POSIX wc -l prints.",
     inputSchema: {
       type: "object",
       properties: { path: { type: "string" }, branch: { type: "string" } },
