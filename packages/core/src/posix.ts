@@ -275,6 +275,11 @@ export interface GcReport {
   deletedBlobs: number;
   reclaimedBytes: number;
   skippedGraceBlobs: number;
+  /**
+   * Garbage chunks stored under a shared (tenant-wide) key. gc unregisters them in this
+   * workspace but leaves the object, because other workspaces may still use it.
+   */
+  releasedSharedBlobs?: number;
 }
 
 export interface ActorContext {

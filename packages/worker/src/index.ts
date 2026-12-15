@@ -1,3 +1,4 @@
+import { encodeKeySegment } from "@mcpfs/core";
 import { McpfsWorkspace, type WorkerEnv } from "./workspace-do.ts";
 
 export { McpfsWorkspace };
@@ -33,11 +34,25 @@ function withCors(res: Response): Response {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
 }
 
+function blobResponse(body: ReadableStream, hash: string): Response {
+  return withCors(
+    new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": "application/octet-stream",
+        "cache-control": "public, max-age=31536000, immutable",
+        etag: `"${hash}"`,
+      },
+    }),
+  );
+}
+
 /**
  * Cloud MCPFS Worker API Gateway:
  *  - GET  /health                         -> health & runtime info
  *  - POST /mcp?workspace=<ws>             -> Streamable HTTP MCP JSON-RPC 2.0
- *  - GET  /v1/blobs/:hash                 -> Direct edge-cached immutable R2 blob read (bypasses DO!)
+ *  - GET  /v1/blobs/:hash                 -> Direct edge-cached immutable R2 blob read, tenant-wide key (bypasses DO!)
+ *  - GET  /v1/ws/:workspace/blobs/:hash   -> Same, workspace-scoped key first, then the tenant-wide key
  *  - ALL  /v1/ws/:workspace/*             -> Routed to sharded McpfsWorkspace Durable Object
  */
 export default {
@@ -74,16 +89,25 @@ export default {
       const key = `${prefix}/${tenant}/blobs/${hash}`;
       const obj = await env.MCPFS_R2.get(key);
       if (!obj) return withCors(Response.json({ error: "ENOENT: blob not found", code: "ENOENT" }, { status: 404 }));
-      return withCors(
-        new Response(obj.body, {
-          status: 200,
-          headers: {
-            "content-type": "application/octet-stream",
-            "cache-control": "public, max-age=31536000, immutable",
-            etag: `"${hash}"`,
-          },
-        }),
-      );
+      return blobResponse(obj.body, hash);
+    }
+
+    // Workspace-scoped chunk read: the workspace's own key first, then the tenant-wide
+    // key that older data (and BLOB_SCOPE=tenant deployments) use.
+    const wsBlobMatch = url.pathname.match(/^\/v1\/ws\/([^/]+)\/blobs\/([a-f0-9]{64})$/);
+    if (wsBlobMatch && request.method === "GET") {
+      const ws = decodeURIComponent(wsBlobMatch[1]!);
+      const hash = wsBlobMatch[2]!;
+      const prefix = env.BLOB_KEY_PREFIX || "tenants";
+      const keys = [
+        `${prefix}/${encodeKeySegment(tenant)}/ws/${encodeKeySegment(ws)}/blobs/${hash}`,
+        `${prefix}/${tenant}/blobs/${hash}`,
+      ];
+      for (const key of keys) {
+        const obj = await env.MCPFS_R2.get(key);
+        if (obj) return blobResponse(obj.body, hash);
+      }
+      return withCors(Response.json({ error: "ENOENT: blob not found", code: "ENOENT" }, { status: 404 }));
     }
 
     // Route /mcp?workspace=<id> or /v1/ws/:workspace/* -> sharded Durable Object

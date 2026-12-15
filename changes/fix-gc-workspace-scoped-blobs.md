@@ -1,0 +1,4 @@
+**Fixed:** `gc` in one workspace no longer deletes chunks another workspace of the same tenant still uses. New chunks are stored under the workspace's own prefix (`{prefix}/{tenant}/ws/{workspace}/blobs/{sha256}`), and gc only deletes objects under that prefix.
+**Added:** `blobScope` config and `BLOB_SCOPE` env var. `workspace` (default) keeps chunks per workspace; `tenant` keeps the old shared layout with dedup across workspaces, and gc there unregisters garbage chunks but never deletes the shared objects. `GcReport.releasedSharedBlobs` counts those.
+**Added:** Worker route `GET /v1/ws/:workspace/blobs/:hash`, which reads the workspace's key first and then the tenant-wide key.
+**Changed:** Reads use the object key recorded in the `blobs` table, so chunks written under the old tenant-wide layout stay readable after upgrading.

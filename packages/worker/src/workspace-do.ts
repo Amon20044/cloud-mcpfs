@@ -4,6 +4,7 @@ import {
   D1SearchIndexAdapter,
   DurableObjectSqlAdapter,
   envNum,
+  parseBlobScope,
   handleMcpRequest,
   LinuxVfsEngine,
   PosixError,
@@ -26,6 +27,8 @@ export interface WorkerEnv {
   DEFAULT_TENANT?: string;
   DEFAULT_BRANCH?: string;
   BLOB_KEY_PREFIX?: string;
+  /** "workspace" (default) or "tenant"; see McpfsConfig.blobScope. */
+  BLOB_SCOPE?: string;
   INLINE_THRESHOLD_BYTES?: string;
   CDC_MIN_BYTES?: string;
   CDC_AVG_BYTES?: string;
@@ -59,6 +62,7 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
           defaultBranch: this.env.DEFAULT_BRANCH || "main",
           tenantId,
           blobKeyPrefix: this.env.BLOB_KEY_PREFIX || "tenants",
+          blobScope: parseBlobScope(this.env.BLOB_SCOPE),
           inlineThresholdBytes: envNum(this.env.INLINE_THRESHOLD_BYTES, 16 * 1024),
           cdcMinSize: envNum(this.env.CDC_MIN_BYTES, 32 * 1024),
           cdcAvgSize: envNum(this.env.CDC_AVG_BYTES, 64 * 1024),

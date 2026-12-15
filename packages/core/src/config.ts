@@ -19,6 +19,15 @@ export interface McpfsConfig {
   defaultBranch: string;
   tenantId: string;
   blobKeyPrefix: string;
+  /**
+   * Who owns a stored chunk.
+   * - "workspace" (default): chunks live under the workspace's own key prefix, so gc in
+   *   one workspace can never delete a chunk another workspace uses. Dedup is per workspace.
+   * - "tenant": chunks are shared by every workspace of a tenant (dedup across workspaces).
+   *   A single workspace cannot know who else uses a shared chunk, so gc never deletes
+   *   shared objects in this mode; it only unregisters them locally.
+   */
+  blobScope: BlobScope;
   inlineThresholdBytes: number;
   cdcMinSize: number;
   cdcAvgSize: number;
@@ -32,6 +41,8 @@ export interface McpfsConfig {
   maxIndexBytes: number;
   memory: MemoryLayoutConfig;
 }
+
+export type BlobScope = "workspace" | "tenant";
 
 export type PartialMcpfsConfig = Partial<Omit<McpfsConfig, "memory">> & {
   memory?: Partial<MemoryLayoutConfig>;
@@ -50,6 +61,7 @@ export const DEFAULT_MCPFS_CONFIG: McpfsConfig = {
   defaultBranch: "main",
   tenantId: "default",
   blobKeyPrefix: "tenants",
+  blobScope: "workspace",
   inlineThresholdBytes: INLINE_THRESHOLD_BYTES,
   cdcMinSize: CDC_MIN_SIZE,
   cdcAvgSize: CDC_AVG_SIZE,
@@ -71,6 +83,7 @@ export function resolveMcpfsConfig(overrides?: PartialMcpfsConfig): McpfsConfig 
     defaultBranch: overrides?.defaultBranch ?? DEFAULT_MCPFS_CONFIG.defaultBranch,
     tenantId: overrides?.tenantId ?? DEFAULT_MCPFS_CONFIG.tenantId,
     blobKeyPrefix: overrides?.blobKeyPrefix ?? DEFAULT_MCPFS_CONFIG.blobKeyPrefix,
+    blobScope: parseBlobScope(overrides?.blobScope),
     inlineThresholdBytes: overrides?.inlineThresholdBytes ?? DEFAULT_MCPFS_CONFIG.inlineThresholdBytes,
     cdcMinSize: overrides?.cdcMinSize ?? DEFAULT_MCPFS_CONFIG.cdcMinSize,
     cdcAvgSize: overrides?.cdcAvgSize ?? DEFAULT_MCPFS_CONFIG.cdcAvgSize,
@@ -98,4 +111,11 @@ export function envNum(val: string | undefined, fallback: number): number {
   if (!val) return fallback;
   const n = Number(val);
   return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/** Accepts "workspace" or "tenant" (for example from a BLOB_SCOPE env var); anything else is rejected. */
+export function parseBlobScope(val: string | undefined): BlobScope {
+  if (val === undefined || val === "") return DEFAULT_MCPFS_CONFIG.blobScope;
+  if (val === "workspace" || val === "tenant") return val;
+  throw new RangeError(`blobScope must be "workspace" or "tenant", got '${val}'`);
 }
