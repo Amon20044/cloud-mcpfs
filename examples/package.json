@@ -1,0 +1,35 @@
+{
+  "name": "@mcpfs/examples",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Runnable Cloud MCPFS examples: local drive, branches, memory, MCP, OpenAI, Anthropic, Vercel AI SDK, LangChain, LangGraph and a personal agent.",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "packageManager": "pnpm@11.21.0",
+  "scripts": {
+    "start": "node --experimental-strip-types --disable-warning=ExperimentalWarning",
+    "all": "node --experimental-strip-types --disable-warning=ExperimentalWarning run-all.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "4.0.120",
+    "@ai-sdk/openai": "4.0.134",
+    "@anthropic-ai/sdk": "1.21.0",
+    "@langchain/anthropic": "1.6.9",
+    "@langchain/core": "1.5.5",
+    "@langchain/langgraph": "1.8.1",
+    "@langchain/openai": "1.8.8",
+    "@mcpfs/core": "link:../packages/core",
+    "@mcpfs/sdk": "link:../packages/sdk",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ai": "7.1.5",
+    "openai": "7.74.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.0",
+    "typescript": "5.9.3"
+  }
+}
