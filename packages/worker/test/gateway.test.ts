@@ -18,7 +18,7 @@ const env: GatewayEnv = {
   ]),
 };
 
-function req(headers: Record<string, string> = {}, url = "https://mcpfs.example/v1/ws/w1/cat?path=/a") {
+function req(headers: Record<string, string> = {}, url = "https://mcpfs.example/mcp?workspace=w1") {
   return new Request(url, { headers });
 }
 

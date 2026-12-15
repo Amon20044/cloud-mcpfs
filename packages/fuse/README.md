@@ -17,4 +17,4 @@ python mcpfs_fuse.py https://mcpfs-edge.<your-subdomain>.workers.dev /mnt/mcpfs 
   --api-key "$MCPFS_API_KEY"
 ```
 
-Every POSIX syscall (`getattr`, `readdir`, `open`, `read`, `write`, `create`, `unlink`, `mkdir`, `rmdir`, `rename`, `truncate`, `chmod`, `symlink`, `readlink`, `link`, `statfs`) maps directly onto the Cloud MCPFS Worker API with a short-TTL metadata cache for responsive directory traversal.
+Every POSIX syscall (`getattr`, `readdir`, `open`, `read`, `write`, `create`, `unlink`, `mkdir`, `rmdir`, `rename`, `truncate`, `chmod`, `chown`, `symlink`, `readlink`, `link`, `statfs`) is one MCP `tools/call` on `POST /mcp?workspace=<id>` (for example `read` is `fs_read` with `encoding: "base64"`), with a short-TTL metadata cache for responsive directory traversal. The same URL works for a deployed Worker or a local `mcpfs serve`. `statfs` reports real numbers only with an admin key and generic ones otherwise.

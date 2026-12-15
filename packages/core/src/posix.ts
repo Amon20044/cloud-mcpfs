@@ -1,7 +1,7 @@
 /**
  * Linux / POSIX VFS constants, errno definitions, and filesystem types.
  * Mirrors <sys/stat.h> and <errno.h> so MCPFS exposes authentic Linux semantics
- * across MCP, REST, SDK, CLI, and FUSE mounts.
+ * across MCP, the SDK, the CLI, and FUSE mounts.
  */
 
 export const S_IFMT = 0o170000;

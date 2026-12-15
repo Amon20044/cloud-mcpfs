@@ -2,7 +2,7 @@ import type { LayeredSearchResult, MemoryTier, MergeResult, SnapshotInfo } from 
 import type { McpfsClient } from "./client.ts";
 
 /**
- * Remote Agent Memory client over Cloud MCPFS HTTP/Worker API.
+ * Remote Agent Memory client over the Cloud MCPFS MCP endpoint (a Worker or `mcpfs serve`).
  * Lets any agent framework remember, recall (4-layer parallel D1 + R2 search),
  * isolate session work via O(1) CoW fork, consolidate via 3-way merge, and rollback cleanly.
  */
@@ -40,22 +40,18 @@ export class RemoteAgentMemory {
     return this.client.mcpCall("memory_rollback", { name });
   }
 
+  /** Starts an isolated session branch on the server; work there through the returned client. */
   async startSession(sessionId: string, fromBranch?: string): Promise<{ branch: string; client: McpfsClient }> {
-    const branch = `session/${sessionId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`;
-    await this.client.fork(branch, fromBranch);
+    const { branch } = await this.client.mcpCall<{ branch: string }>("memory_start_session", { sessionId, fromBranch });
     return { branch, client: this.client.onBranch(branch) };
   }
 
-  async consolidateSession(
+  /** Checkpoints the target branch, then merges the session into it, in one server call. */
+  consolidateSession(
     sessionBranch: string,
     targetBranch = this.client.defaultBranch,
     strategy: "abort" | "ours" | "theirs" = "abort",
   ): Promise<{ checkpoint: SnapshotInfo; merge: MergeResult }> {
-    const checkpoint = await this.checkpoint(`pre-merge-${Date.now().toString(36)}`, {
-      branch: targetBranch,
-      message: `Auto checkpoint before merging ${sessionBranch}`,
-    });
-    const merge = await this.client.merge(sessionBranch, targetBranch, strategy);
-    return { checkpoint, merge };
+    return this.client.mcpCall("memory_consolidate", { sessionBranch, targetBranch, strategy });
   }
 }
