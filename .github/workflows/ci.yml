@@ -77,12 +77,37 @@ jobs:
           path: stress/out
           retention-days: 14
 
+  examples:
+    name: examples (25, offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # The examples link to the built packages.
+      - run: pnpm build
+      # Separate project and lockfile, so framework SDKs stay out of the library's tree.
+      - run: pnpm install --frozen-lockfile
+        working-directory: examples
+      - run: pnpm typecheck
+        working-directory: examples
+      # No API keys here: every LLM example plays its script.
+      - run: pnpm all
+        working-directory: examples
+
   ci:
     name: ci
     if: always()
-    needs: [test, extras, stress]
+    needs: [test, extras, stress, examples]
     runs-on: ubuntu-latest
     steps:
       - name: All required jobs passed
         run: |
-          [ "${{ needs.test.result }}" = "success" ] && [ "${{ needs.extras.result }}" = "success" ] && [ "${{ needs.stress.result }}" = "success" ]
+          [ "${{ needs.test.result }}" = "success" ] && [ "${{ needs.extras.result }}" = "success" ] && [ "${{ needs.stress.result }}" = "success" ] && [ "${{ needs.examples.result }}" = "success" ]
