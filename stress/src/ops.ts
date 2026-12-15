@@ -519,6 +519,9 @@ export class Harness {
         // but every snapshot that survives must still read back exactly.
         const listed = new Set(this.vfs.listSnapshots().map((s) => s.name));
         for (const name of [...m.snapshots.keys()]) if (!listed.has(name)) m.snapshots.delete(name);
+        // Text on a restored branch got there by the restore, not by a direct write, so
+        // only the ISS-13 check (feature "search") may search for it afterwards.
+        for (const [tok, where] of [...this.writtenAt]) if (where.startsWith(`${snap.branch}:`)) this.writtenAt.delete(tok);
         this.syncTokens();
         await this.checkTree(snap.branch, "/");
         return true;
