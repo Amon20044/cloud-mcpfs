@@ -5,8 +5,38 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  verify:
+  test:
+    name: test (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      # The lockfile is the contract: a PR that changes dependencies must commit the lockfile too.
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  extras:
+    name: fuse + bench smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,8 +47,16 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile || pnpm install
-      - run: pnpm build
-      - run: pnpm check
+      - run: pnpm install --frozen-lockfile
       - run: python3 -m py_compile packages/fuse/mcpfs_fuse.py
       - run: pnpm bench:local
+
+  ci:
+    name: ci
+    if: always()
+    needs: [test, extras]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All required jobs passed
+        run: |
+          [ "${{ needs.test.result }}" = "success" ] && [ "${{ needs.extras.result }}" = "success" ]
