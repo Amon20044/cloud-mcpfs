@@ -17,5 +17,5 @@ The approach in a few sentences. Name the files that matter.
 - [ ] Schema changes ship as a new numbered migration, never an edit to an applied one (see `docs/ENGINEERING.md`)
 - [ ] Multi-row changes run inside one transaction
 - [ ] `pnpm check` passes locally
-- [ ] `CHANGELOG.md` has a line under **Unreleased** for anything a user would notice
+- [ ] A note in `changes/` for anything a user would notice (see `changes/README.md`)
 - [ ] Living plan item(s): ISS-__ / DUP-__

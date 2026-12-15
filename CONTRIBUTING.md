@@ -62,7 +62,8 @@ New knobs go into `McpfsConfig` with a default, a doc comment and a test.
 2. Write the failing test first for bug fixes.
 3. Follow `docs/ENGINEERING.md`, especially for schema, transactions and blobs.
 4. Keep each PR to one change. Mechanical refactors go in their own PR.
-5. Add a line under **Unreleased** in `CHANGELOG.md` if a user would notice.
+5. Add a note file in `changes/` if a user would notice (see `changes/README.md`).
+   One file per PR means parallel PRs never conflict on the changelog.
 6. Use [Conventional Commits](https://www.conventionalcommits.org/) for commit and PR
    titles (`fix(gc): ...`, `feat(memory): ...`).
 7. Fill in the PR template (Before, After, How).
@@ -82,5 +83,6 @@ Performance PRs include before and after numbers from `pnpm bench:local` (or
 
 ## Releases
 
-Versions follow semver. `CHANGELOG.md` is the record of what changed; a release moves
-the **Unreleased** lines under the new version heading.
+Versions follow semver. `CHANGELOG.md` is the record of what changed. To release,
+run `pnpm changelog <version>`, which folds the notes in `changes/` into
+`CHANGELOG.md` and removes them.

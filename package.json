@@ -41,7 +41,8 @@
     "bench:cloud": "node --experimental-strip-types benchmarks/src/bench-cloud.ts",
     "bench:scale": "node --experimental-strip-types benchmarks/src/bench-scale.ts",
     "bench:report": "node --experimental-strip-types benchmarks/src/report.ts",
-    "deploy": "pnpm --filter @mcpfs/worker deploy"
+    "deploy": "pnpm --filter @mcpfs/worker deploy",
+    "changelog": "node scripts/changelog.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260405.0",
