@@ -3,6 +3,7 @@ export * from "./path.ts";
 export * from "./cdc.ts";
 export * from "./config.ts";
 export * from "./schema.ts";
+export * from "./migrations.ts";
 export * from "./storage.ts";
 export * from "./auth.ts";
 export * from "./api-keys.ts";

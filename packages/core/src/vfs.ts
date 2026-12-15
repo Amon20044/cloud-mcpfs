@@ -28,7 +28,7 @@ import {
   type StatFs,
   type WatchEvent,
 } from "./posix.ts";
-import { MCPFS_SCHEMA_SQL } from "./schema.ts";
+import { migrateSchema, type MigrationReport } from "./migrations.ts";
 import {
   executeLayeredSearch,
   parallelMap,
@@ -313,6 +313,8 @@ export class LinuxVfsEngine {
   private readonly chunkClaims = new Map<string, number>();
   /** Object deletes gc has committed to but not finished, by chunk hash. */
   private readonly pendingChunkDeletes = new Map<string, Promise<void>>();
+  /** What opening this workspace did to its schema (versions, migrations run, orphan rows dropped). */
+  schemaMigration!: MigrationReport;
 
   constructor(opts: VfsOptions) {
     this.workspaceId = opts.workspaceId;
@@ -334,7 +336,7 @@ export class LinuxVfsEngine {
   }
 
   private bootstrap(): void {
-    this.sql.exec(MCPFS_SCHEMA_SQL);
+    this.schemaMigration = migrateSchema(this.sql);
     this.sql.transaction(() => {
       const defBranch = this.config.defaultBranch;
       const main = this.sql.first<BranchRow>("SELECT * FROM branches WHERE name = ?", defBranch);
@@ -1962,9 +1964,11 @@ export class LinuxVfsEngine {
           syscall: "deleteBranch",
         });
       }
-      this.sql.run("DELETE FROM locks WHERE branch_id = ?", b.id);
-      this.sql.run("DELETE FROM dentry_revs WHERE branch_id = ?", b.id);
-      this.sql.run("DELETE FROM inode_revs WHERE branch_id = ?", b.id);
+      // The schema cascades these deletes too; doing them here keeps a SqlAdapter that runs
+      // without foreign key enforcement just as clean.
+      for (const table of ["locks", "xattrs", "trash_entries", "dentry_revs", "inode_revs"]) {
+        this.sql.run(`DELETE FROM ${table} WHERE branch_id = ?`, b.id);
+      }
       this.sql.run("DELETE FROM branches WHERE id = ?", b.id);
       this.audit(actor, name, "delete_branch", "/");
     });

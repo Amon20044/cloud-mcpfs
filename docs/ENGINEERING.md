@@ -28,16 +28,32 @@ Application code checks are a second line of defence; the schema is the first.
 
 ## 2. Schema changes are migrations
 
-- The schema is versioned with `PRAGMA user_version` and an ordered list of
-  migrations. A migration is applied once, inside one transaction, and never edited
-  after it has shipped; fixes are new migrations.
+- `MCPFS_SCHEMA_SQL` in `packages/core/src/schema.ts` is the schema at
+  `SCHEMA_VERSION`. A fresh database gets it in one step. Never edit a table that has
+  shipped without adding a migration for it.
+- Migrations live in `packages/core/src/migrations.ts`, numbered and append-only. A
+  migration is applied once, inside its own transaction together with the version
+  bump, and never edited after it has shipped; fixes are new migrations. If it throws,
+  the transaction rolls back and `SchemaMigrationError` says which version failed and
+  that the database is still at the old one.
+- The version is stored in the `workspace_meta` row `schema_version`, not in
+  `PRAGMA user_version`, so the same code works on `node:sqlite`, Durable Object
+  SQLite and D1. A database newer than the code is refused; upgrade the code instead.
 - SQLite cannot add a `CHECK` or `FOREIGN KEY` to an existing table with `ALTER TABLE`.
-  Use the documented 12-step rebuild: create `new_x`, copy rows, drop `x`, rename,
-  recreate indexes, then run `PRAGMA foreign_key_check` before committing.
-- Every migration ships with a test that opens a database at the previous version,
-  migrates it, and checks the data survived and the new constraints hold.
-- D1 migrations under `packages/worker/migrations` are generated from the same SQL
-  constants in `packages/core`, never maintained by hand.
+  Rebuild it: rename the old table to `x__vN`, create the new table from the schema
+  constant, copy the rows with an explicit column list, carry `sqlite_sequence` over,
+  then drop the `__vN` tables children first. Rows that would break a new foreign key
+  are left out and counted in the migration report, never silently kept.
+- Never use `PRAGMA foreign_keys = OFF` in a migration: Durable Objects and D1 ignore
+  it inside a transaction. Use `PRAGMA defer_foreign_keys = ON` when rows must be
+  written out of order.
+- Every migration ships with a test that builds a database at the previous version
+  from a frozen copy of the old schema (`packages/core/test/schema/fixtures`),
+  migrates it, and checks that the data survived, the new constraints hold, and a
+  failing migration leaves the old database untouched.
+- D1 migrations under `packages/worker/migrations` are numbered SQL files and must
+  match the SQL constants in `packages/core/src/search.ts`. Apply them with
+  `wrangler d1 migrations apply`.
 
 ## 3. Transactions
 

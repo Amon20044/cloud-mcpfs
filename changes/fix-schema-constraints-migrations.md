@@ -1,0 +1,4 @@
+**Changed:** The SQLite schema now enforces its own rules: foreign keys from every branch-owned table to `branches` (deleting a branch removes its rows), `CHECK` constraints on closed sets, sizes and cross-column rules, and no empty or `/`-containing names. Existing databases are upgraded in place on first open by schema migration 2.
+**Added:** Schema versioning with numbered migrations (`migrateSchema`, `SCHEMA_VERSION`, `SchemaMigrationError`). Each migration runs in one transaction; a failure leaves the database at its old version. A database newer than the code is refused.
+**Fixed:** Deleting a branch now also removes its xattrs and trash entries.
+**Removed:** Five indexes that repeated a primary key or unique constraint (`idx_inode_revs_lookup`, `idx_dentry_revs_dir`, `idx_xattrs_lookup`, `idx_audit_log_ts`, and the D1 `idx_mcpfs_files_scope`), which doubled write cost. D1 users apply `packages/worker/migrations/0002_drop_duplicate_scope_index.sql`.

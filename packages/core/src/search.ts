@@ -142,8 +142,8 @@ CREATE TABLE IF NOT EXISTS mcpfs_files (
   UNIQUE(workspace, branch, path)
 );
 
-CREATE INDEX IF NOT EXISTS idx_mcpfs_files_scope
-  ON mcpfs_files (workspace, branch, path);
+-- UNIQUE(workspace, branch, path) already indexes these columns; an older build added a copy.
+DROP INDEX IF EXISTS idx_mcpfs_files_scope;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS mcpfs_files_fts USING fts5(
   path,
