@@ -1,6 +1,7 @@
 import { globToRegExp, normalizePath } from "./path.ts";
 import type { ActorContext, Dirent } from "./posix.ts";
 import type { SqlAdapter } from "./storage.ts";
+import { clampLimit } from "./tool-args.ts";
 
 /**
  * Resource-Aware 4-Layer Parallel Search Engine (Linux VFS + Cloudflare D1 FTS5 + R2 CAS).
@@ -249,7 +250,7 @@ export class D1SearchIndexAdapter implements SearchIndexAdapter {
   }): Promise<IndexHit[]> {
     const ftsQ = buildFtsMatch(opts.query);
     if (!ftsQ) return [];
-    const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
+    const limit = clampLimit(opts.limit, 20, 100);
     const prefix = opts.pathPrefix && opts.pathPrefix !== "/" ? `${normalizePath(opts.pathPrefix)}%` : "%";
     const terms = extractSearchTerms(opts.query);
 
@@ -330,7 +331,7 @@ export class LocalSqliteFtsAdapter implements SearchIndexAdapter {
   }): Promise<IndexHit[]> {
     const ftsQ = buildFtsMatch(opts.query);
     if (!ftsQ) return [];
-    const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
+    const limit = clampLimit(opts.limit, 20, 100);
     const prefix = opts.pathPrefix && opts.pathPrefix !== "/" ? `${normalizePath(opts.pathPrefix)}%` : "%";
     const terms = extractSearchTerms(opts.query);
 
@@ -416,7 +417,7 @@ export async function executeLayeredSearch(
   const branch = opts.branch ?? opts.defaultBranch;
   const cwd = normalizePath(opts.cwd ?? "/");
   const rootPrefix = normalizePath(opts.pathPrefix ?? "/");
-  const limit = Math.max(1, Math.min(opts.limit ?? 12, 100));
+  const limit = clampLimit(opts.limit, 12, 100);
   const concurrency = Math.max(1, opts.concurrency ?? opts.defaultConcurrency);
   const mode: SearchMode = opts.mode ?? (opts.deepScan ? "deep" : "adaptive");
   const explicitLayers = opts.layers ? new Set(opts.layers) : null;

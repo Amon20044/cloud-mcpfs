@@ -1,5 +1,6 @@
 import { AgentMemory, type MemoryTier } from "./memory.ts";
 import { PosixError, type ActorContext } from "./posix.ts";
+import { checkToolArgs, McpInvalidParamsError, type ArgSchema } from "./tool-args.ts";
 import type { LinuxVfsEngine } from "./vfs.ts";
 
 /**
@@ -39,8 +40,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         path: { type: "string", description: "Absolute POSIX file path" },
-        startLine: { type: "number", description: "1-indexed start line (default: 1)" },
-        endLine: { type: "number", description: "1-indexed inclusive end line" },
+        startLine: { type: "integer", minimum: 0, description: "1-indexed start line (default: 1)" },
+        endLine: { type: "integer", minimum: 0, description: "1-indexed inclusive end line" },
         numberLines: { type: "boolean", description: "Prefix each line with its line number" },
         branch: { type: "string" },
       },
@@ -55,8 +56,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         path: { type: "string" },
-        offset: { type: "number" },
-        length: { type: "number" },
+        offset: { type: "integer", minimum: 0 },
+        length: { type: "integer", minimum: 0 },
         branch: { type: "string" },
       },
       required: ["path"],
@@ -70,7 +71,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         path: { type: "string" },
-        lines: { type: "number", description: "Number of lines (default: 20)" },
+        lines: { type: "integer", minimum: 0, description: "Number of lines (default: 20)" },
         numberLines: { type: "boolean" },
         branch: { type: "string" },
       },
@@ -85,7 +86,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         path: { type: "string" },
-        lines: { type: "number", description: "Number of lines (default: 20)" },
+        lines: { type: "integer", minimum: 0, description: "Number of lines (default: 20)" },
         numberLines: { type: "boolean" },
         branch: { type: "string" },
       },
@@ -144,7 +145,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     description: "Render an ASCII directory tree (Linux tree).",
     inputSchema: {
       type: "object",
-      properties: { path: { type: "string" }, maxDepth: { type: "number" }, branch: { type: "string" } },
+      properties: { path: { type: "string" }, maxDepth: { type: "integer", minimum: 0 }, branch: { type: "string" } },
     },
   },
   {
@@ -153,7 +154,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     description: "Summarize byte and file usage per subdirectory (Linux du).",
     inputSchema: {
       type: "object",
-      properties: { path: { type: "string" }, maxDepth: { type: "number" }, branch: { type: "string" } },
+      properties: { path: { type: "string" }, maxDepth: { type: "integer", minimum: 0 }, branch: { type: "string" } },
     },
   },
   {
@@ -183,9 +184,9 @@ export const MCP_TOOLS: McpToolDef[] = [
         path: { type: "string" },
         content: { type: "string" },
         createParents: { type: "boolean" },
-        expectedVersion: { type: "number" },
+        expectedVersion: { type: "integer", minimum: 0 },
         idempotencyKey: { type: "string" },
-        mode: { type: "number" },
+        mode: { type: "integer", minimum: 0, maximum: 0o7777 },
         branch: { type: "string" },
       },
       required: ["path", "content"],
@@ -202,7 +203,7 @@ export const MCP_TOOLS: McpToolDef[] = [
           type: "array",
           items: {
             type: "object",
-            properties: { path: { type: "string" }, content: { type: "string" }, mode: { type: "number" } },
+            properties: { path: { type: "string" }, content: { type: "string" }, mode: { type: "integer", minimum: 0, maximum: 0o7777 } },
             required: ["path", "content"],
           },
         },
@@ -242,7 +243,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         oldString: { type: "string" },
         newString: { type: "string" },
         replaceAll: { type: "boolean" },
-        expectedVersion: { type: "number" },
+        expectedVersion: { type: "integer", minimum: 0 },
         idempotencyKey: { type: "string" },
         branch: { type: "string" },
       },
@@ -257,10 +258,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         path: { type: "string" },
-        startLine: { type: "number" },
-        endLine: { type: "number" },
+        startLine: { type: "integer", minimum: 0 },
+        endLine: { type: "integer", minimum: 0 },
         replacement: { type: "string" },
-        expectedVersion: { type: "number" },
+        expectedVersion: { type: "integer", minimum: 0 },
         idempotencyKey: { type: "string" },
         branch: { type: "string" },
       },
@@ -275,7 +276,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         path: { type: "string" },
-        afterLine: { type: "number" },
+        afterLine: { type: "integer", minimum: 0 },
         content: { type: "string" },
         branch: { type: "string" },
       },
@@ -290,8 +291,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         path: { type: "string" },
-        startLine: { type: "number" },
-        endLine: { type: "number" },
+        startLine: { type: "integer", minimum: 0 },
+        endLine: { type: "integer", minimum: 0 },
         branch: { type: "string" },
       },
       required: ["path", "startLine", "endLine"],
@@ -306,10 +307,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         srcPath: { type: "string" },
         dstPath: { type: "string" },
-        startLine: { type: "number" },
-        endLine: { type: "number" },
+        startLine: { type: "integer", minimum: 0 },
+        endLine: { type: "integer", minimum: 0 },
         insertMode: { type: "string", enum: ["overwrite", "append", "insert"] },
-        insertAfterLine: { type: "number" },
+        insertAfterLine: { type: "integer", minimum: 0 },
         sourceBranch: { type: "string" },
         targetBranch: { type: "string" },
       },
@@ -391,7 +392,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     description: "Change POSIX permission bits on a file or directory.",
     inputSchema: {
       type: "object",
-      properties: { path: { type: "string" }, mode: { type: "number" }, branch: { type: "string" } },
+      properties: { path: { type: "string" }, mode: { type: "integer", minimum: 0, maximum: 0o7777 }, branch: { type: "string" } },
       required: ["path", "mode"],
     },
   },
@@ -404,7 +405,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         path: { type: "string" },
         content: { type: "string" },
-        expectedVersion: { type: "number" },
+        expectedVersion: { type: "integer", minimum: 0 },
         idempotencyKey: { type: "string" },
         branch: { type: "string" },
       },
@@ -420,10 +421,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         srcPath: { type: "string" },
         dstPath: { type: "string" },
-        startLine: { type: "number" },
-        endLine: { type: "number" },
+        startLine: { type: "integer", minimum: 0 },
+        endLine: { type: "integer", minimum: 0 },
         insertMode: { type: "string", enum: ["overwrite", "append", "insert"] },
-        insertAfterLine: { type: "number" },
+        insertAfterLine: { type: "integer", minimum: 0 },
         idempotencyKey: { type: "string" },
         branch: { type: "string" },
       },
@@ -449,7 +450,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         path: { type: "string" },
         patch: { type: "string" },
-        expectedVersion: { type: "number" },
+        expectedVersion: { type: "integer", minimum: 0 },
         idempotencyKey: { type: "string" },
         branch: { type: "string" },
       },
@@ -472,7 +473,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     description: "List historical versions of a file recorded in immutable MVCC inode history.",
     inputSchema: {
       type: "object",
-      properties: { path: { type: "string" }, limit: { type: "number" }, branch: { type: "string" } },
+      properties: { path: { type: "string" }, limit: { type: "integer", minimum: 0 }, branch: { type: "string" } },
       required: ["path"],
     },
   },
@@ -484,8 +485,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         path: { type: "string" },
-        version: { type: "number" },
-        expectedVersion: { type: "number" },
+        version: { type: "integer", minimum: 1 },
+        expectedVersion: { type: "integer", minimum: 0 },
         branch: { type: "string" },
       },
       required: ["path", "version"],
@@ -507,7 +508,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     description: "List recoverable items currently in the branch trash.",
     inputSchema: {
       type: "object",
-      properties: { limit: { type: "number" }, branch: { type: "string" } },
+      properties: { limit: { type: "integer", minimum: 0 }, branch: { type: "string" } },
     },
   },
   {
@@ -562,13 +563,13 @@ export const MCP_TOOLS: McpToolDef[] = [
         glob: { type: "string" },
         extensions: { type: "array", items: { type: "string" } },
         exclude: { type: "array", items: { type: "string" } },
-        minSize: { type: "number" },
-        maxSize: { type: "number" },
-        limit: { type: "number" },
+        minSize: { type: "integer", minimum: 0 },
+        maxSize: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 0 },
         deepScan: { type: "boolean" },
-        deadlineMs: { type: "number" },
-        maxScanBytes: { type: "number" },
-        maxStorageRequests: { type: "number" },
+        deadlineMs: { type: "integer", minimum: 0 },
+        maxScanBytes: { type: "integer", minimum: 0 },
+        maxStorageRequests: { type: "integer", minimum: 0 },
         branch: { type: "string" },
       },
       required: ["query"],
@@ -586,8 +587,8 @@ export const MCP_TOOLS: McpToolDef[] = [
         glob: { type: "string" },
         regex: { type: "boolean" },
         ignoreCase: { type: "boolean" },
-        contextLines: { type: "number" },
-        maxMatches: { type: "number" },
+        contextLines: { type: "integer", minimum: 0 },
+        maxMatches: { type: "integer", minimum: 0 },
         branch: { type: "string" },
       },
       required: ["pattern"],
@@ -604,7 +605,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         rootPath: { type: "string" },
         glob: { type: "string" },
         ignoreCase: { type: "boolean" },
-        maxMatches: { type: "number" },
+        maxMatches: { type: "integer", minimum: 0 },
         branch: { type: "string" },
       },
       required: ["pattern"],
@@ -620,7 +621,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         rootPath: { type: "string" },
         pattern: { type: "string" },
         type: { type: "string", enum: ["file", "dir", "symlink"] },
-        maxDepth: { type: "number" },
+        maxDepth: { type: "integer", minimum: 0 },
         branch: { type: "string" },
       },
     },
@@ -710,7 +711,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         query: { type: "string" },
         tier: { type: "string", enum: ["episodic", "semantic", "procedural", "working"] },
-        limit: { type: "number" },
+        limit: { type: "integer", minimum: 0 },
         branch: { type: "string" },
       },
       required: ["query"],
@@ -784,7 +785,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     description: "Retrieve per-agent audit log events.",
     inputSchema: {
       type: "object",
-      properties: { limit: { type: "number" }, agent: { type: "string" }, branch: { type: "string" } },
+      properties: { limit: { type: "integer", minimum: 0 }, agent: { type: "string" }, branch: { type: "string" } },
     },
   },
 ];
@@ -979,9 +980,11 @@ export async function handleMcpRequest(
       }
 
       case "tools/call": {
-        const name = String(req.params?.name ?? "");
-        const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
-        const data = await dispatchMcpTool(vfs, name, args, actor);
+        const name = req.params?.name;
+        if (typeof name !== "string" || name.length === 0) {
+          throw new McpInvalidParamsError("Invalid params: tools/call needs a tool name string in params.name");
+        }
+        const data = await dispatchMcpTool(vfs, name, req.params?.arguments ?? {}, actor);
         return {
           jsonrpc: "2.0",
           id,
@@ -1000,6 +1003,9 @@ export async function handleMcpRequest(
         };
     }
   } catch (err) {
+    if (err instanceof McpInvalidParamsError) {
+      return { jsonrpc: "2.0", id, error: { code: JSONRPC_INVALID_PARAMS, message: err.message, data: err.toJSON() } };
+    }
     if (err instanceof PosixError) {
       return {
         jsonrpc: "2.0",
@@ -1015,12 +1021,23 @@ export async function handleMcpRequest(
   }
 }
 
+const MCP_TOOLS_BY_NAME = new Map(MCP_TOOLS.map((t) => [t.name, t]));
+
+/**
+ * Run one MCP tool. The arguments are checked against the tool's `inputSchema`
+ * first, so every caller (MCP, the SDK adapters, embedders) gets the same
+ * contract: an unknown tool or a wrong argument throws `McpInvalidParamsError`
+ * before anything is read or written.
+ */
 export async function dispatchMcpTool(
   vfs: LinuxVfsEngine,
   name: string,
-  a: Record<string, unknown>,
+  args: unknown,
   actor?: ActorContext,
 ): Promise<unknown> {
+  const def = MCP_TOOLS_BY_NAME.get(name);
+  if (!def) throw new McpInvalidParamsError(`Unknown tool: '${name}'`);
+  const a = checkToolArgs(name, def.inputSchema as ArgSchema, args);
   const branch = typeof a.branch === "string" ? a.branch : vfs.config.defaultBranch;
   const mem = new AgentMemory(vfs);
 
@@ -1326,6 +1343,7 @@ export async function dispatchMcpTool(
         branch: typeof a.branch === "string" ? a.branch : undefined,
       });
     default:
-      throw new PosixError("EINVAL", `unknown MCP tool '${name}'`);
+      // Listed in MCP_TOOLS but not wired up here: a server bug, not a caller mistake.
+      throw new Error(`MCP tool '${name}' has no handler`);
   }
 }
