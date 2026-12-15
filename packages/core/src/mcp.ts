@@ -995,14 +995,7 @@ export async function handleMcpRequest(
           if (toolError) return { jsonrpc: "2.0", id, result: toolError };
           throw err;
         }
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
-            structuredContent: typeof data === "object" && data !== null ? data : { value: data },
-          },
-        };
+        return { jsonrpc: "2.0", id, result: toolResult(data) };
       }
 
       default:
@@ -1045,6 +1038,56 @@ function toolExecutionError(err: unknown): Record<string, unknown> | null {
 }
 
 const MCP_TOOLS_BY_NAME = new Map(MCP_TOOLS.map((t) => [t.name, t]));
+
+
+/**
+ * `_meta` key that tells a client a tool's result was wrapped to fit `structuredContent`.
+ * Its value is the key that holds the result: `"items"` for a list, `"value"` for anything
+ * that isn't an object.
+ */
+export const MCPFS_WRAPPED_META = "cloud-mcpfs/wrapped";
+
+/** What a tools/call result holds for a tool's return value. */
+export interface McpToolResult {
+  content: { type: "text"; text: string }[];
+  structuredContent: Record<string, unknown>;
+  _meta?: { [MCPFS_WRAPPED_META]: "items" | "value" };
+}
+
+/**
+ * Builds the tools/call result for a tool's return value. MCP requires `structuredContent`
+ * to be a JSON object, so a list goes under `items` and a string, number, boolean or null
+ * under `value`, with `_meta` naming the key so clients can unwrap it. The text block
+ * carries the same result, serialized, for clients that read only text.
+ */
+export function toolResult(data: unknown): McpToolResult {
+  const text = typeof data === "string" ? data : (JSON.stringify(data, null, 2) ?? "null");
+  if (Array.isArray(data)) {
+    return { content: [{ type: "text", text }], structuredContent: { items: data }, _meta: { [MCPFS_WRAPPED_META]: "items" } };
+  }
+  if (typeof data === "object" && data !== null) {
+    return { content: [{ type: "text", text }], structuredContent: data as Record<string, unknown> };
+  }
+  return {
+    content: [{ type: "text", text }],
+    structuredContent: { value: data ?? null },
+    _meta: { [MCPFS_WRAPPED_META]: "value" },
+  };
+}
+
+/**
+ * Turns a tools/call result back into the value the tool returned: the inverse of
+ * {@link toolResult}. Results from servers that don't wrap are returned as they are.
+ */
+export function unwrapToolResult(result: { structuredContent?: unknown; content?: { text?: string }[]; _meta?: Record<string, unknown> } | undefined): unknown {
+  if (!result) return undefined;
+  const sc = result.structuredContent;
+  const key = result._meta?.[MCPFS_WRAPPED_META];
+  if ((key === "items" || key === "value") && typeof sc === "object" && sc !== null && key in sc) {
+    return (sc as Record<string, unknown>)[key];
+  }
+  return sc ?? result.content?.[0]?.text;
+}
 
 /**
  * Run one MCP tool. The arguments are checked against the tool's `inputSchema`

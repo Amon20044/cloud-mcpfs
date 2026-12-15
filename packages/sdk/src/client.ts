@@ -2,6 +2,7 @@ import {
   McpInvalidParamsError,
   POSIX_ERRNO,
   PosixError,
+  unwrapToolResult,
   type AuditEvent,
   type BranchInfo,
   type CatResult,
@@ -725,12 +726,14 @@ export class McpfsClient {
       }),
     });
     const json = (await res.json()) as {
-      result?: { structuredContent?: unknown; content?: { text: string }[]; isError?: boolean };
+      result?: { structuredContent?: unknown; content?: { text: string }[]; isError?: boolean; _meta?: Record<string, unknown> };
       error?: { code: number; message: string; data?: unknown };
     };
     if (json.error) throw mcpErrorFrom(json.error.message, json.error.data);
     if (json.result?.isError) throw mcpErrorFrom(json.result.content?.[0]?.text ?? "tool call failed", json.result.structuredContent);
-    return (json.result?.structuredContent ?? json.result?.content?.[0]?.text) as T;
+    // Lists and plain values arrive wrapped in an object; hand back what the tool returned,
+    // so a remote call gives the same shape as a local createToolExecutor call.
+    return unwrapToolResult(json.result) as T;
   }
 }
 
