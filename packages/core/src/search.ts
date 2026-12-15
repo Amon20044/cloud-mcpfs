@@ -193,7 +193,32 @@ function buildFtsMatch(query: string): string | null {
     .match(/[a-z0-9_]+/g) ?? [];
   const terms = [...new Set(raw.filter((t) => t.length >= 2))].slice(0, 12);
   if (terms.length === 0) return null;
-  return terms.map((t) => `${t}*`).join(" OR ");
+  // Words match by prefix ("bandw" finds "bandwidth"). A number matches only itself: as a
+  // prefix, "93" would find "931z" in every ISO timestamp ending in .931Z.
+  return terms.map((t) => (isNumberTerm(t) ? t : `${t}*`)).join(" OR ");
+}
+
+/** A query term made only of digits, which must match a whole number. */
+export function isNumberTerm(term: string): boolean {
+  return /^[0-9]+$/.test(term);
+}
+
+const ALNUM = /[a-z0-9]/i;
+
+/**
+ * Index of the next match of `term` in `lower` at or after `from`, or -1. Numbers and terms of
+ * three characters or fewer match only as a whole token, with no letter or digit on either side,
+ * so "93" finds "93%" but not "931" or "1930", and "id" does not match inside "void".
+ */
+export function findTerm(lower: string, term: string, from = 0): number {
+  const whole = isNumberTerm(term) || term.length <= 3;
+  for (let pos = lower.indexOf(term, from); pos >= 0; pos = lower.indexOf(term, pos + 1)) {
+    if (!whole) return pos;
+    const prev = pos > 0 ? lower[pos - 1]! : " ";
+    const next = pos + term.length < lower.length ? lower[pos + term.length]! : " ";
+    if (!ALNUM.test(prev) && !ALNUM.test(next)) return pos;
+  }
+  return -1;
 }
 
 export function extractSearchTerms(query: string): string[] {
@@ -209,7 +234,10 @@ export function makeExcerpt(text: string, terms: string[], maxLen = 220): { snip
   const lower = text.toLowerCase();
   let bestIdx = -1;
   for (const t of terms) {
-    const i = lower.indexOf(t);
+    // A whole-token match first; a short word the index matched by prefix ("id" in "identity")
+    // still gets an excerpt at that prefix. Numbers never fall back to a part of a longer number.
+    let i = findTerm(lower, t);
+    if (i < 0 && !isNumberTerm(t)) i = lower.indexOf(t);
     if (i >= 0 && (bestIdx === -1 || i < bestIdx)) bestIdx = i;
   }
   if (bestIdx === -1) {
@@ -568,7 +596,11 @@ export async function executeLayeredSearch(
         const lowerPath = f.path.toLowerCase();
         let pathScore = 0;
         for (const term of terms) {
-          if (lowerPath.includes(term)) pathScore += f.name.toLowerCase().includes(term) ? 5.0 : 2.5;
+          // Numbers match whole numbers in paths too; words keep matching anywhere in the path.
+          const inPath = isNumberTerm(term) ? findTerm(lowerPath, term) >= 0 : lowerPath.includes(term);
+          if (!inPath) continue;
+          const inName = isNumberTerm(term) ? findTerm(f.name.toLowerCase(), term) >= 0 : f.name.toLowerCase().includes(term);
+          pathScore += inName ? 5.0 : 2.5;
         }
         if (pathScore > 0) {
           const inCwd = cwd !== "/" && (f.path === cwd || f.path.startsWith(`${cwd}/`));
@@ -683,16 +715,8 @@ export async function executeLayeredSearch(
         const lower = text.toLowerCase();
         let score = 0;
         for (const t of terms) {
-          let pos = lower.indexOf(t);
           let count = 0;
-          while (pos >= 0 && count < 6) {
-            // For very short tokens (<=3 chars, e.g. "93"), avoid false hits inside larger words/timestamps
-            const prevCh = pos > 0 ? lower[pos - 1]! : " ";
-            const nextCh = pos + t.length < lower.length ? lower[pos + t.length]! : " ";
-            const isBoundary = t.length > 3 || (!/[a-z0-9]/i.test(prevCh) && !/[a-z0-9]/i.test(nextCh));
-            if (isBoundary) count++;
-            pos = lower.indexOf(t, pos + t.length);
-          }
+          for (let pos = findTerm(lower, t); pos >= 0 && count < 6; pos = findTerm(lower, t, pos + t.length)) count++;
           if (count > 0) score += 2.0 + Math.min(count, 5) * 0.6;
         }
         if (score > 0) {
