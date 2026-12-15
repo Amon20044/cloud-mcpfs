@@ -1,0 +1,1 @@
+**Added:** Developer flow: CI on Node 22 and 24 with a strict lockfile, a PR template, `docs/ENGINEERING.md` (SQLite and Durable Object rules), shared test fixtures in `packages/core/test/support`, and per-PR change notes in `changes/`.
