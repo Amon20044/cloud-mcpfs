@@ -36,6 +36,17 @@ export class McpInvalidParamsError extends Error {
   }
 }
 
+/**
+ * The call named no tool, or one this server does not have. Unlike bad arguments, this stays a
+ * JSON-RPC protocol error (-32602): there is no tool to report a result for.
+ */
+export class McpUnknownToolError extends McpInvalidParamsError {
+  constructor(message: string) {
+    super(message);
+    this.name = "McpUnknownToolError";
+  }
+}
+
 export interface ArgSchema {
   type?: string | string[];
   properties?: Record<string, ArgSchema>;

@@ -1,6 +1,6 @@
 import { AgentMemory, type MemoryTier } from "./memory.ts";
 import { PosixError, type ActorContext } from "./posix.ts";
-import { checkToolArgs, McpInvalidParamsError, type ArgSchema } from "./tool-args.ts";
+import { checkToolArgs, McpInvalidParamsError, McpUnknownToolError, type ArgSchema } from "./tool-args.ts";
 import type { LinuxVfsEngine } from "./vfs.ts";
 
 /**
@@ -982,9 +982,18 @@ export async function handleMcpRequest(
       case "tools/call": {
         const name = req.params?.name;
         if (typeof name !== "string" || name.length === 0) {
-          throw new McpInvalidParamsError("Invalid params: tools/call needs a tool name string in params.name");
+          throw new McpUnknownToolError("Invalid params: tools/call needs a tool name string in params.name");
         }
-        const data = await dispatchMcpTool(vfs, name, req.params?.arguments ?? {}, actor);
+        let data: unknown;
+        try {
+          data = await dispatchMcpTool(vfs, name, req.params?.arguments ?? {}, actor);
+        } catch (err) {
+          // Bad arguments and filesystem errors are results the model should see and act on
+          // (MCP "tool execution errors", SEP-1303), not protocol failures its client swallows.
+          const toolError = toolExecutionError(err);
+          if (toolError) return { jsonrpc: "2.0", id, result: toolError };
+          throw err;
+        }
         return {
           jsonrpc: "2.0",
           id,
@@ -1007,11 +1016,10 @@ export async function handleMcpRequest(
       return { jsonrpc: "2.0", id, error: { code: JSONRPC_INVALID_PARAMS, message: err.message, data: err.toJSON() } };
     }
     if (err instanceof PosixError) {
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32000 - err.errno, message: err.message, data: err.toJSON() },
-      };
+      // One fixed server-error code; the errno travels in data. `-32000 - errno` used to land
+      // on codes MCP gives other meanings (-32002 is "resource not found" for every method).
+      const code = err.code === "ENOENT" && req.method === "resources/read" ? MCP_RESOURCE_NOT_FOUND : MCPFS_SERVER_ERROR;
+      return { jsonrpc: "2.0", id, error: { code, message: err.message, data: err.toJSON() } };
     }
     return {
       jsonrpc: "2.0",
@@ -1019,6 +1027,20 @@ export async function handleMcpRequest(
       error: { code: -32603, message: err instanceof Error ? err.message : "Internal MCPFS error" },
     };
   }
+}
+
+/** MCP's code for a `resources/read` of a URI that does not exist. */
+export const MCP_RESOURCE_NOT_FOUND = -32002;
+/** Every other filesystem error outside a tool call; `error.data.code` / `error.data.errno` say which. */
+export const MCPFS_SERVER_ERROR = -32000;
+
+/** A tool call that failed in a way the caller can fix, as an `isError` result; null for anything else. */
+function toolExecutionError(err: unknown): Record<string, unknown> | null {
+  if (err instanceof McpUnknownToolError) return null;
+  if (err instanceof McpInvalidParamsError || err instanceof PosixError) {
+    return { content: [{ type: "text", text: err.message }], structuredContent: err.toJSON(), isError: true };
+  }
+  return null;
 }
 
 const MCP_TOOLS_BY_NAME = new Map(MCP_TOOLS.map((t) => [t.name, t]));
@@ -1036,7 +1058,7 @@ export async function dispatchMcpTool(
   actor?: ActorContext,
 ): Promise<unknown> {
   const def = MCP_TOOLS_BY_NAME.get(name);
-  if (!def) throw new McpInvalidParamsError(`Unknown tool: '${name}'`);
+  if (!def) throw new McpUnknownToolError(`Unknown tool: '${name}'`);
   const a = checkToolArgs(name, def.inputSchema as ArgSchema, args);
   const branch = typeof a.branch === "string" ? a.branch : vfs.config.defaultBranch;
   const mem = new AgentMemory(vfs);

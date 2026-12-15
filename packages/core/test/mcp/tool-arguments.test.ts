@@ -15,7 +15,9 @@ import { createTestEngine } from "../support/engine.ts";
 // never checked against the tool's own inputSchema. A string `limit` was silently
 // ignored, `path: 5` wrote `/5`, and a fractional `limit` reached SQLite as `LIMIT 2.5`
 // and came back as a -32603 "datatype mismatch". Every call is now checked against the
-// schema first, and bad arguments get -32602 Invalid params with a list of problems.
+// schema first. Bad arguments come back as a tool result with isError: true (MCP's
+// "tool execution error", SEP-1303, see ISS-16) listing every problem, so the model can
+// read it and fix the call; an unknown tool is still a -32602 protocol error.
 
 const actor = { agent: "t", scopes: ["read", "write", "admin"] as ("read" | "write" | "admin")[] };
 
@@ -26,8 +28,11 @@ async function call(vfs: Parameters<typeof handleMcpRequest>[0], name: unknown, 
 }
 
 function issues(res: JsonRpcResponse): ToolArgIssue[] {
-  expect(res.error?.code).toBe(-32602);
-  return (res.error?.data as { issues: ToolArgIssue[] }).issues;
+  expect(res.error).toBeUndefined();
+  const result = res.result as { isError?: boolean; content: { text: string }[]; structuredContent: { issues: ToolArgIssue[] } };
+  expect(result.isError).toBe(true);
+  expect(result.content[0]!.text).toMatch(/^Invalid arguments for tool/);
+  return result.structuredContent.issues;
 }
 
 async function engineWithHistory() {
@@ -44,11 +49,11 @@ describe("MCP tool arguments are checked against the tool's schema (ISS-29)", ()
     ["fs_list_trash", { limit: 1.5 }],
     ["fs_list_versions", { path: "/a.txt", limit: 0.5 }],
     ["memory_recall", { query: "x", limit: 3.7 }],
-  ])("%s with a fractional limit gets -32602 and never reaches SQLite", async (tool, args) => {
+  ])("%s with a fractional limit is refused before it reaches SQLite", async (tool, args) => {
     const { vfs } = await engineWithHistory();
     const res = await call(vfs, tool, args);
     expect(issues(res)).toEqual([{ path: "arguments.limit", message: expect.stringContaining("must be an integer") }]);
-    expect(res.error?.message).not.toMatch(/datatype mismatch/);
+    expect(JSON.stringify(res)).not.toMatch(/datatype mismatch/);
   });
 
   it("a string limit is rejected instead of silently ignored", async () => {
@@ -102,7 +107,7 @@ describe("MCP tool arguments are checked against the tool's schema (ISS-29)", ()
     ["a string", "/a.txt"],
     ["an array", ["/a.txt"]],
     ["a number", 42],
-  ])("arguments that are %s instead of an object get -32602", async (_label, args) => {
+  ])("arguments that are %s instead of an object are refused", async (_label, args) => {
     const { vfs } = createTestEngine();
     const res = await call(vfs, "fs_cat", args);
     expect(issues(res)[0]).toMatchObject({ path: "arguments", message: expect.stringContaining("must be an object") });

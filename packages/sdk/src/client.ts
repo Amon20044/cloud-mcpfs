@@ -1,4 +1,6 @@
 import {
+  McpInvalidParamsError,
+  POSIX_ERRNO,
   PosixError,
   type AuditEvent,
   type BranchInfo,
@@ -722,8 +724,35 @@ export class McpfsClient {
         params: { name: toolName, arguments: args },
       }),
     });
-    const json = (await res.json()) as { result?: { structuredContent?: T; content?: { text: string }[] }; error?: { message: string } };
-    if (json.error) throw new Error(json.error.message);
+    const json = (await res.json()) as {
+      result?: { structuredContent?: unknown; content?: { text: string }[]; isError?: boolean };
+      error?: { code: number; message: string; data?: unknown };
+    };
+    if (json.error) throw mcpErrorFrom(json.error.message, json.error.data);
+    if (json.result?.isError) throw mcpErrorFrom(json.result.content?.[0]?.text ?? "tool call failed", json.result.structuredContent);
     return (json.result?.structuredContent ?? json.result?.content?.[0]?.text) as T;
   }
+}
+
+/**
+ * Rebuild the error a server-side tool threw from an MCP error or `isError` result, so remote
+ * callers can branch on `err.code === "ENOENT"` or `err.issues` exactly as local callers do.
+ */
+function mcpErrorFrom(message: string, data: unknown): Error {
+  const d = (typeof data === "object" && data !== null ? data : {}) as {
+    code?: unknown;
+    path?: unknown;
+    syscall?: unknown;
+    issues?: unknown;
+  };
+  if (typeof d.code === "string" && d.code in POSIX_ERRNO) {
+    const code = d.code as PosixCode;
+    const path = typeof d.path === "string" ? d.path : undefined;
+    // PosixError puts "CODE: " in front and " 'path'" after; take them off so they are not doubled.
+    let text = message.startsWith(`${code}: `) ? message.slice(code.length + 2) : message;
+    if (path && text.endsWith(` '${path}'`)) text = text.slice(0, -(path.length + 3));
+    return new PosixError(code, text, { path, syscall: typeof d.syscall === "string" ? d.syscall : undefined });
+  }
+  if (Array.isArray(d.issues)) return new McpInvalidParamsError(message, d.issues as McpInvalidParamsError["issues"]);
+  return new Error(message);
 }
