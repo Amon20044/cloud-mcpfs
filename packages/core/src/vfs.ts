@@ -28,7 +28,7 @@ import {
   type StatFs,
   type WatchEvent,
 } from "./posix.ts";
-import { countLines, countNewlines, joinLines, splitLines } from "./lines.ts";
+import { countLines, countNewlines, joinLines, resolveInsertPoint, resolveLineRange, splitLines, type LineRangeMode } from "./lines.ts";
 import { applyUnifiedDiff, type AppliedPatch } from "./patch.ts";
 import { migrateSchema, type MigrationReport } from "./migrations.ts";
 import {
@@ -3650,10 +3650,22 @@ export class LinuxVfsEngine {
     };
   }
 
-  /** Replace exact 1-indexed line range `[startLine, endLine]` with `replacement` atomically. */
+  /**
+   * Replace exact 1-indexed line range `[startLine, endLine]` with `replacement` atomically.
+   * An empty range (`endLine = startLine - 1`, or `startLine` one past the last line) inserts.
+   */
   async editLines(
     rawPath: string,
     opts: WriteOptions & { startLine: number; endLine: number; replacement: string },
+  ): Promise<{ stat: Stat; oldLineCount: number; newLineCount: number }> {
+    return this.replaceLines(rawPath, opts, "gap", "editLines");
+  }
+
+  private async replaceLines(
+    rawPath: string,
+    opts: WriteOptions & { startLine: number; endLine: number; replacement: string },
+    mode: LineRangeMode,
+    syscall: string,
   ): Promise<{ stat: Stat; oldLineCount: number; newLineCount: number }> {
     const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
@@ -3662,20 +3674,21 @@ export class LinuxVfsEngine {
     return this.once(
       opts,
       { name: "editLines", branch, path: norm, request: [opts.startLine, opts.endLine, opts.replacement, opts.expectedVersion] },
-      (claim) => this.updateFile(norm, "editLines", opts, { retry: false, allowMissing: false }, (bytes) => {
-      const { lines, finalNewline } = splitLines(UTF8_DEC.decode(bytes!));
-      const s = Math.max(1, Math.floor(opts.startLine));
-      const e = Math.min(lines.length, Math.floor(opts.endLine));
-      if (s > lines.length + 1 || e < s - 1) {
-        throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine} (file has ${lines.length} lines)`, {
-          path: norm,
-          syscall: "editLines",
-        });
-      }
-      removed = Math.max(0, e - s + 1);
-      lines.splice(s - 1, removed, ...repLines);
-      return joinLines(lines, finalNewline);
-    }, claim),
+      (claim) =>
+        this.updateFile(
+          norm,
+          syscall,
+          opts,
+          { retry: false, allowMissing: false },
+          (bytes) => {
+            const { lines, finalNewline } = splitLines(UTF8_DEC.decode(bytes!));
+            const range = resolveLineRange(lines.length, opts.startLine, opts.endLine, mode, { path: norm, syscall });
+            removed = range.count;
+            lines.splice(range.start - 1, range.count, ...repLines);
+            return joinLines(lines, finalNewline);
+          },
+          claim,
+        ),
       (stat) => ({ stat, oldLineCount: removed, newLineCount: repLines.length }),
     );
   }
@@ -3701,7 +3714,7 @@ export class LinuxVfsEngine {
           (bytes) => {
             const text = UTF8_DEC.decode(bytes!);
             const { lines, finalNewline } = splitLines(text);
-            const at = Math.max(0, Math.min(lines.length, Math.floor(opts.afterLine)));
+            const at = resolveInsertPoint(lines.length, opts.afterLine, { path: norm, syscall: "insertLines" });
             lines.splice(at, 0, ...add);
             return joinLines(lines, finalNewline);
           },
@@ -3716,7 +3729,7 @@ export class LinuxVfsEngine {
     rawPath: string,
     opts: WriteOptions & { startLine: number; endLine: number },
   ): Promise<{ stat: Stat; deletedLines: number }> {
-    const res = await this.editLines(rawPath, { ...opts, replacement: "" });
+    const res = await this.replaceLines(rawPath, { ...opts, replacement: "" }, "lines", "deleteLines");
     return { stat: res.stat, deletedLines: res.oldLineCount };
   }
 
@@ -3744,6 +3757,12 @@ export class LinuxVfsEngine {
       endLine: opts.endLine,
       actor: opts.actor,
     });
+    // Out-of-range lines fail here, before anything is written: they used to copy an empty
+    // text, which in overwrite mode emptied the destination.
+    resolveLineRange(slice.totalLines, opts.startLine, opts.endLine, "lines", { path: slice.path, syscall: "copyLines" });
+    if (opts.insertMode === "insert" && opts.insertAfterLine !== undefined && !Number.isFinite(opts.insertAfterLine)) {
+      resolveInsertPoint(0, opts.insertAfterLine, { path: normalizePath(dstPath), syscall: "copyLines" });
+    }
     const copiedLines = countLines(slice.content);
     const mode = opts.insertMode ?? "overwrite";
 
@@ -4145,20 +4164,18 @@ export class LinuxVfsEngine {
             { retry: false, allowMissing: false },
             (bytes) => {
               const { lines, finalNewline } = splitLines(UTF8_DEC.decode(bytes!));
-              const s = Math.max(1, Math.floor(opts.startLine));
-              const e = Math.min(lines.length, Math.floor(opts.endLine));
-              if (s > lines.length || e < s) {
-                throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine}`, {
-                  path: srcNorm,
-                  syscall: "moveLines",
-                });
-              }
-              extracted = lines.splice(s - 1, e - s + 1);
+              const where = { path: srcNorm, syscall: "moveLines" };
+              const { start: s, end: e, count } = resolveLineRange(lines.length, opts.startLine, opts.endLine, "lines", where);
+              const rawAfter = resolveInsertPoint(Number.MAX_SAFE_INTEGER, opts.insertAfterLine ?? 0, where);
+              extracted = lines.splice(s - 1, count);
               let insertAt = lines.length;
               if (opts.insertMode === "insert") {
-                const rawAfter = Math.max(0, Math.floor(opts.insertAfterLine ?? 0));
+                // Like `ed`'s m command: the lines cannot move to a place inside themselves.
+                if (rawAfter >= s && rawAfter < e) {
+                  throw new PosixError("EINVAL", `cannot move lines ${s}..${e} to after line ${rawAfter}, inside the range`, where);
+                }
                 // Adjust target index if lines above it were removed
-                insertAt = rawAfter >= e ? rawAfter - extracted.length : Math.min(rawAfter, lines.length);
+                insertAt = rawAfter >= e ? rawAfter - extracted.length : rawAfter;
               } else if (opts.insertMode === "overwrite") {
                 lines.length = 0;
                 insertAt = 0;

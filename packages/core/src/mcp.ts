@@ -254,7 +254,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_edit_lines",
     category: "write",
-    description: "Replace an exact 1-indexed line range [startLine..endLine] with new content atomically.",
+    description: "Replace an exact 1-indexed line range [startLine..endLine] with new content atomically. An empty range (endLine = startLine - 1, up to one past the last line) inserts; an endLine past the end stops at the last line.",
     inputSchema: {
       type: "object",
       properties: {
@@ -287,7 +287,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_delete_lines",
     category: "write",
-    description: "Delete exact 1-indexed lines [startLine..endLine] from a file.",
+    description: "Delete exact 1-indexed lines [startLine..endLine] from a file. The range must hold at least one line; an endLine past the end stops at the last line.",
     inputSchema: {
       type: "object",
       properties: {
@@ -302,7 +302,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_copy_lines",
     category: "write",
-    description: "Copy lines [startLine..endLine] from srcPath into dstPath (overwrite, append, or insert after a line; works across branches).",
+    description: "Copy lines [startLine..endLine] from srcPath into dstPath (overwrite, append, or insert after a line; works across branches). The range must hold at least one line; an endLine past the end stops at the last line.",
     inputSchema: {
       type: "object",
       properties: {
@@ -416,7 +416,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_move_lines",
     category: "write",
-    description: "Move 1-indexed lines [startLine..endLine] from srcPath into dstPath (same file or cross-file).",
+    description: "Move 1-indexed lines [startLine..endLine] from srcPath into dstPath (same file or cross-file). The range must hold at least one line; an endLine past the end stops at the last line. Within one file, the lines cannot move to a place inside themselves.",
     inputSchema: {
       type: "object",
       properties: {
