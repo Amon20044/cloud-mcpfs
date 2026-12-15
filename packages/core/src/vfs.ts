@@ -103,6 +103,9 @@ interface ManifestRow {
   length_bytes: number;
 }
 
+/** How many times an append-like update re-applies itself after losing a version race. */
+const UPDATE_RETRY_ATTEMPTS = 8;
+
 /** Bytes a write already has in hand, so the search index need not read them back. */
 interface IndexHint {
   contentHash: string;
@@ -331,6 +334,8 @@ export class LinuxVfsEngine {
    * matching the filesystem even when an earlier update finishes late.
    */
   private indexQueue: Promise<void> = Promise.resolve();
+  /** Tail of the queue of read-modify-write updates per `branch\0path`, so they run one at a time. */
+  private readonly updateLocks = new Map<string, Promise<unknown>>();
 
   constructor(opts: VfsOptions) {
     this.workspaceId = opts.workspaceId;
@@ -1853,41 +1858,149 @@ export class LinuxVfsEngine {
     return this.materializeInode(res.inode, Math.max(0, offset), length);
   }
 
+  /**
+   * The one read-modify-write path. Reads the file's bytes and version from the same inode,
+   * computes the new content, and writes it only if the file still has that version, so a
+   * concurrent write is never silently overwritten.
+   *
+   * Updates to the same path through this engine run one at a time. On a version conflict
+   * (a write from elsewhere landed in between):
+   * - `retry: true` re-reads and applies the change again on top, up to a few times. For
+   *   changes that mean the same thing on any content: append, prepend, pwrite, truncate,
+   *   a regex replace.
+   * - `retry: false` fails with EAGAIN. For edits that refer to lines or text the caller saw.
+   * A caller that passes `expectedVersion` always gets exactly one attempt against that version.
+   *
+   * `update` gets the current bytes, or null when the file does not exist (only when
+   * `allowMissing`; otherwise the read fails with ENOENT), and returns the new content,
+   * or null to leave the file as it is.
+   */
+  private async updateFile(
+    rawPath: string,
+    syscall: string,
+    opts: WriteOptions | undefined,
+    behavior: { retry: boolean; allowMissing: boolean },
+    update: (current: Uint8Array | null) => Uint8Array | string | null,
+  ): Promise<Stat> {
+    const branchName = opts?.branch ?? this.config.defaultBranch;
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    const norm = normalizePath(rawPath);
+    const key = `${branchName}\0${norm}`;
+    const pinned = opts?.expectedVersion;
+    const attempts = pinned === undefined && behavior.retry ? UPDATE_RETRY_ATTEMPTS : 1;
+
+    const run = async (): Promise<Stat> => {
+      for (let attempt = 1; ; attempt++) {
+        const current = await this.readForUpdate(norm, branchName, actor, syscall, behavior.allowMissing);
+        if (pinned !== undefined && pinned !== current.version) {
+          throw new PosixError("EAGAIN", `version conflict: expected ${pinned}, actual ${current.version}`, {
+            path: norm,
+            syscall,
+          });
+        }
+        const next = update(current.data);
+        if (next === null) return this.stat(norm, { branch: branchName, actor });
+        try {
+          return await this.writeFile(norm, next, {
+            ...opts,
+            branch: branchName,
+            actor,
+            expectedVersion: current.version,
+            idempotencyKey: undefined,
+          });
+        } catch (e) {
+          if (!(attempt < attempts && e instanceof PosixError && e.code === "EAGAIN")) throw e;
+          // A short random wait so two writers retrying in step do not keep colliding.
+          await new Promise((resolve) => setTimeout(resolve, Math.random() * 2 ** attempt));
+        }
+      }
+    };
+
+    const previous = this.updateLocks.get(key) ?? Promise.resolve();
+    const result = previous.then(run, run);
+    const tail = result.catch(() => {});
+    this.updateLocks.set(key, tail);
+    void tail.then(() => {
+      if (this.updateLocks.get(key) === tail) this.updateLocks.delete(key);
+    });
+    return result;
+  }
+
+  /** A file's bytes and version, read from one inode so the two always agree. Version 0 = missing. */
+  private async readForUpdate(
+    norm: string,
+    branchName: string,
+    actor: ActorContext,
+    syscall: string,
+    allowMissing: boolean,
+  ): Promise<{ data: Uint8Array | null; version: number }> {
+    assertAccess(actor, "read", { path: norm, branch: branchName, syscall });
+    const chain = this.branchChain(this.getBranch(branchName));
+    let inode: InodeRow;
+    try {
+      inode = this.resolveAt(chain, norm, { followLastSymlink: true, syscall }).inode;
+    } catch (e) {
+      if (allowMissing && e instanceof PosixError && e.code === "ENOENT") return { data: null, version: 0 };
+      throw e;
+    }
+    if (isDir(inode.mode)) {
+      throw new PosixError("EISDIR", "illegal operation on a directory", { path: norm, syscall });
+    }
+    return { data: await this.materializeInode(inode), version: inode.version };
+  }
+
   async pwrite(rawPath: string, chunk: Uint8Array, offset: number, opts?: WriteOptions): Promise<Stat> {
     if (offset < 0) throw new PosixError("EINVAL", "negative offset", { path: rawPath, syscall: "pwrite" });
-    let existing: Uint8Array = new Uint8Array(0);
-    try {
-      existing = await this.readFile(rawPath, opts);
-    } catch (e) {
-      if (!(e instanceof PosixError && e.code === "ENOENT")) throw e;
-    }
-    const nextLen = Math.max(existing.byteLength, offset + chunk.byteLength);
-    const merged = new Uint8Array(nextLen);
-    merged.set(existing, 0);
-    merged.set(chunk, offset);
-    return this.writeFile(rawPath, merged, opts);
+    return this.idempotent(opts, "pwrite", rawPath, () =>
+      this.updateFile(rawPath, "pwrite", opts, { retry: true, allowMissing: true }, (existing) => {
+        const cur = existing ?? new Uint8Array(0);
+        const merged = new Uint8Array(Math.max(cur.byteLength, offset + chunk.byteLength));
+        merged.set(cur, 0);
+        merged.set(chunk, offset);
+        return merged;
+      }),
+    );
   }
 
   async appendFile(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
     const chunk = typeof content === "string" ? UTF8_ENC.encode(content) : content;
-    let existing: Uint8Array = new Uint8Array(0);
-    try {
-      existing = await this.readFile(rawPath, opts);
-    } catch (e) {
-      if (!(e instanceof PosixError && e.code === "ENOENT")) throw e;
-    }
-    const next = new Uint8Array(existing.byteLength + chunk.byteLength);
-    next.set(existing, 0);
-    next.set(chunk, existing.byteLength);
-    return this.writeFile(rawPath, next, opts);
+    return this.idempotent(opts, "appendFile", rawPath, () =>
+      this.updateFile(rawPath, "append", opts, { retry: true, allowMissing: true }, (existing) => {
+        const cur = existing ?? new Uint8Array(0);
+        const next = new Uint8Array(cur.byteLength + chunk.byteLength);
+        next.set(cur, 0);
+        next.set(chunk, cur.byteLength);
+        return next;
+      }),
+    );
   }
 
   async truncate(rawPath: string, length = 0, opts?: WriteOptions): Promise<Stat> {
     if (length < 0) throw new PosixError("EINVAL", "negative length", { path: rawPath, syscall: "truncate" });
-    const cur = await this.readFile(rawPath, opts);
-    const next = new Uint8Array(length);
-    next.set(cur.subarray(0, Math.min(cur.byteLength, length)), 0);
-    return this.writeFile(rawPath, next, opts);
+    return this.idempotent(opts, "truncate", rawPath, () =>
+      this.updateFile(rawPath, "truncate", opts, { retry: true, allowMissing: false }, (existing) => {
+        const cur = existing ?? new Uint8Array(0);
+        const next = new Uint8Array(length);
+        next.set(cur.subarray(0, Math.min(cur.byteLength, length)), 0);
+        return next;
+      }),
+    );
+  }
+
+  /** Run a mutation once per idempotency key: a retry with the same key gets the first result back. */
+  private async idempotent<T>(
+    opts: WriteOptions | undefined,
+    op: string,
+    rawPath: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const cached = this.checkIdempotency<T>(opts?.idempotencyKey, op, branch, norm);
+    if (cached) return cached;
+    const out = await run();
+    this.saveIdempotency(opts?.idempotencyKey, op, branch, norm, out);
+    return out;
   }
 
   /** Atomic search-and-replace patch inside a text file (with optimistic version guard). */
@@ -1902,26 +2015,20 @@ export class LinuxVfsEngine {
     const cached = this.checkIdempotency<{ stat: Stat; replacements: number }>(opts?.idempotencyKey, "editFile", branch, norm);
     if (cached) return cached;
 
-    const st = this.stat(norm, opts);
-    const text = await this.readText(norm, opts);
-    if (!oldString || !text.includes(oldString)) {
-      throw new PosixError("EINVAL", "target text not found in file", { path: norm, syscall: "edit" });
-    }
     let replacements = 0;
-    let updated: string;
-    if (opts?.replaceAll) {
-      const parts = text.split(oldString);
-      replacements = parts.length - 1;
-      updated = parts.join(newString);
-    } else {
+    const nextStat = await this.updateFile(norm, "edit", opts, { retry: false, allowMissing: false }, (bytes) => {
+      const text = UTF8_DEC.decode(bytes!);
+      if (!oldString || !text.includes(oldString)) {
+        throw new PosixError("EINVAL", "target text not found in file", { path: norm, syscall: "edit" });
+      }
+      if (opts?.replaceAll) {
+        const parts = text.split(oldString);
+        replacements = parts.length - 1;
+        return parts.join(newString);
+      }
       replacements = 1;
-      updated = text.replace(oldString, newString);
-    }
-    const nextStat = await this.writeFile(norm, updated, {
-      ...opts,
-      branch,
-      expectedVersion: opts?.expectedVersion ?? st.version,
-      idempotencyKey: undefined,
+      // A function replacement keeps `$&` and friends in newString literal.
+      return text.replace(oldString, () => newString);
     });
     const out = { stat: nextStat, replacements };
     this.saveIdempotency(opts?.idempotencyKey, "editFile", branch, norm, out);
@@ -3110,25 +3217,22 @@ export class LinuxVfsEngine {
     );
     if (cached) return cached;
 
-    const st = this.stat(norm, { branch, actor: opts.actor });
-    const text = await this.readText(norm, { branch, actor: opts.actor });
-    const lines = text === "" ? [] : text.split("\n");
-    const s = Math.max(1, Math.floor(opts.startLine));
-    const e = Math.min(lines.length, Math.floor(opts.endLine));
-    if (s > lines.length + 1 || e < s - 1) {
-      throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine} (file has ${lines.length} lines)`, {
-        path: norm,
-        syscall: "editLines",
-      });
-    }
     const repLines = opts.replacement === "" ? [] : opts.replacement.split("\n");
-    const removed = Math.max(0, e - s + 1);
-    lines.splice(s - 1, removed, ...repLines);
-    const nextStat = await this.writeFile(norm, lines.join("\n"), {
-      ...opts,
-      branch,
-      expectedVersion: opts.expectedVersion ?? st.version,
-      idempotencyKey: undefined,
+    let removed = 0;
+    const nextStat = await this.updateFile(norm, "editLines", opts, { retry: false, allowMissing: false }, (bytes) => {
+      const text = UTF8_DEC.decode(bytes!);
+      const lines = text === "" ? [] : text.split("\n");
+      const s = Math.max(1, Math.floor(opts.startLine));
+      const e = Math.min(lines.length, Math.floor(opts.endLine));
+      if (s > lines.length + 1 || e < s - 1) {
+        throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine} (file has ${lines.length} lines)`, {
+          path: norm,
+          syscall: "editLines",
+        });
+      }
+      removed = Math.max(0, e - s + 1);
+      lines.splice(s - 1, removed, ...repLines);
+      return lines.join("\n");
     });
     const out = { stat: nextStat, oldLineCount: removed, newLineCount: repLines.length };
     this.saveIdempotency(opts.idempotencyKey, "editLines", branch, norm, out);
@@ -3150,17 +3254,13 @@ export class LinuxVfsEngine {
     );
     if (cached) return cached;
 
-    const st = this.stat(norm, { branch, actor: opts.actor });
-    const text = await this.readText(norm, { branch, actor: opts.actor });
-    const lines = text === "" ? [] : text.split("\n");
-    const at = Math.max(0, Math.min(lines.length, Math.floor(opts.afterLine)));
     const add = opts.content.split("\n");
-    lines.splice(at, 0, ...add);
-    const nextStat = await this.writeFile(norm, lines.join("\n"), {
-      ...opts,
-      branch,
-      expectedVersion: opts.expectedVersion ?? st.version,
-      idempotencyKey: undefined,
+    const nextStat = await this.updateFile(norm, "insertLines", opts, { retry: false, allowMissing: false }, (bytes) => {
+      const text = UTF8_DEC.decode(bytes!);
+      const lines = text === "" ? [] : text.split("\n");
+      const at = Math.max(0, Math.min(lines.length, Math.floor(opts.afterLine)));
+      lines.splice(at, 0, ...add);
+      return lines.join("\n");
     });
     const out = { stat: nextStat, insertedLines: add.length };
     this.saveIdempotency(opts.idempotencyKey, "insertLines", branch, norm, out);
@@ -3345,22 +3445,33 @@ export class LinuxVfsEngine {
     const changed: { path: string; replacements: number }[] = [];
     let totalReplacements = 0;
 
-    for (const f of targets) {
-      const bytes = await this.readFile(f.path, { branch, actor });
-      if (bytes.subarray(0, Math.min(bytes.byteLength, 4096)).includes(0)) continue;
-      const text = UTF8_DEC.decode(bytes);
+    const isBinary = (bytes: Uint8Array) => bytes.subarray(0, Math.min(bytes.byteLength, 4096)).includes(0);
+    const replaceAll = (text: string) => {
       let count = 0;
       const updated = text.replace(re, (...args) => {
         count++;
         return typeof replacement === "string" ? replacement : String(args[0]);
       });
-      if (count > 0) {
-        totalReplacements += count;
-        changed.push({ path: f.path, replacements: count });
-        if (!opts?.dryRun) {
-          await this.writeFile(f.path, updated, { branch, actor });
-        }
+      return { updated, count };
+    };
+
+    const countIn = (bytes: Uint8Array) => (isBinary(bytes) ? null : replaceAll(UTF8_DEC.decode(bytes)));
+
+    for (const f of targets) {
+      let count = 0;
+      if (opts?.dryRun) {
+        count = countIn(await this.readFile(f.path, { branch, actor }))?.count ?? 0;
+      } else {
+        // Applied to the file as it stands when written: a write that lands first is kept, not lost.
+        await this.updateFile(f.path, "replaceInFiles", { branch, actor }, { retry: true, allowMissing: false }, (cur) => {
+          const res = countIn(cur!);
+          count = res?.count ?? 0;
+          return count === 0 ? null : res!.updated;
+        });
       }
+      if (count === 0) continue;
+      totalReplacements += count;
+      changed.push({ path: f.path, replacements: count });
     }
     return { filesChanged: changed.length, totalReplacements, files: changed };
   }
@@ -3532,25 +3643,19 @@ export class LinuxVfsEngine {
     if (cached) return cached;
 
     const prefix = typeof content === "string" ? UTF8_ENC.encode(content) : content;
-    let existing: Uint8Array = new Uint8Array(0);
-    let currentVersion: number | undefined;
-    try {
-      const st = this.stat(norm, { branch, actor: opts?.actor });
-      currentVersion = st.version;
-      existing = await this.readFile(norm, { branch, actor: opts?.actor });
-    } catch (e) {
-      if (!(e instanceof PosixError && e.code === "ENOENT")) throw e;
-    }
-    const next = new Uint8Array(prefix.byteLength + existing.byteLength);
-    next.set(prefix, 0);
-    next.set(existing, prefix.byteLength);
-    const stat = await this.writeFile(norm, next, {
-      ...opts,
-      branch,
-      createParents: opts?.createParents ?? true,
-      expectedVersion: opts?.expectedVersion ?? currentVersion,
-      idempotencyKey: undefined,
-    });
+    const stat = await this.updateFile(
+      norm,
+      "prepend",
+      { ...opts, createParents: opts?.createParents ?? true },
+      { retry: true, allowMissing: true },
+      (existing) => {
+        const cur = existing ?? new Uint8Array(0);
+        const next = new Uint8Array(prefix.byteLength + cur.byteLength);
+        next.set(prefix, 0);
+        next.set(cur, prefix.byteLength);
+        return next;
+      },
+    );
     this.saveIdempotency(opts?.idempotencyKey, "prepend", branch, norm, stat);
     return stat;
   }
@@ -3581,33 +3686,37 @@ export class LinuxVfsEngine {
     if (cached) return cached;
 
     if (srcNorm === dstNorm && srcBranch === dstBranch) {
-      const st = this.stat(srcNorm, { branch: srcBranch, actor: opts.actor });
-      const text = await this.readText(srcNorm, { branch: srcBranch, actor: opts.actor });
-      const lines = text === "" ? [] : text.split("\n");
-      const s = Math.max(1, Math.floor(opts.startLine));
-      const e = Math.min(lines.length, Math.floor(opts.endLine));
-      if (s > lines.length || e < s) {
-        throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine}`, {
-          path: srcNorm,
-          syscall: "moveLines",
-        });
-      }
-      const extracted = lines.splice(s - 1, e - s + 1);
-      let insertAt = lines.length;
-      if (opts.insertMode === "insert") {
-        const rawAfter = Math.max(0, Math.floor(opts.insertAfterLine ?? 0));
-        // Adjust target index if lines above it were removed
-        insertAt = rawAfter >= e ? rawAfter - extracted.length : Math.min(rawAfter, lines.length);
-      } else if (opts.insertMode === "overwrite") {
-        lines.length = 0;
-        insertAt = 0;
-      }
-      lines.splice(Math.max(0, Math.min(lines.length, insertAt)), 0, ...extracted);
-      const stat = await this.writeFile(srcNorm, lines.join("\n"), {
-        branch: srcBranch,
-        expectedVersion: opts.expectedVersion ?? st.version,
-        actor: opts.actor,
-      });
+      let extracted: string[] = [];
+      const stat = await this.updateFile(
+        srcNorm,
+        "moveLines",
+        { branch: srcBranch, expectedVersion: opts.expectedVersion, actor: opts.actor },
+        { retry: false, allowMissing: false },
+        (bytes) => {
+          const text = UTF8_DEC.decode(bytes!);
+          const lines = text === "" ? [] : text.split("\n");
+          const s = Math.max(1, Math.floor(opts.startLine));
+          const e = Math.min(lines.length, Math.floor(opts.endLine));
+          if (s > lines.length || e < s) {
+            throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine}`, {
+              path: srcNorm,
+              syscall: "moveLines",
+            });
+          }
+          extracted = lines.splice(s - 1, e - s + 1);
+          let insertAt = lines.length;
+          if (opts.insertMode === "insert") {
+            const rawAfter = Math.max(0, Math.floor(opts.insertAfterLine ?? 0));
+            // Adjust target index if lines above it were removed
+            insertAt = rawAfter >= e ? rawAfter - extracted.length : Math.min(rawAfter, lines.length);
+          } else if (opts.insertMode === "overwrite") {
+            lines.length = 0;
+            insertAt = 0;
+          }
+          lines.splice(Math.max(0, Math.min(lines.length, insertAt)), 0, ...extracted);
+          return lines.join("\n");
+        },
+      );
       const result = { srcStat: stat, dstStat: stat, movedLines: extracted.length, content: extracted.join("\n") };
       this.saveIdempotency(opts.idempotencyKey, "moveLines", dstBranch, `${srcNorm}->${dstNorm}`, result);
       return result;
