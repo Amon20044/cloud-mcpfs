@@ -106,6 +106,48 @@ interface ManifestRow {
 /** How many times an append-like update re-applies itself after losing a version race. */
 const UPDATE_RETRY_ATTEMPTS = 8;
 
+/**
+ * An idempotency key a mutation is about to use. The write that carries it records the key in
+ * its own commit transaction, so the key and the change land together or not at all.
+ */
+interface IdempotencyClaim {
+  key: string;
+  op: string;
+  branch: string;
+  path: string;
+  requestHash: string;
+  /** Builds the result stored under the key from the stat the write committed. */
+  shape: (stat: Stat) => unknown;
+  /** True once a commit recorded the key. */
+  recorded: boolean;
+}
+
+/** Thrown inside a commit to roll it back when another writer already used the same key. */
+class IdempotentReplay extends Error {
+  constructor() {
+    super("idempotency key already recorded");
+    this.name = "IdempotentReplay";
+  }
+}
+
+/** Strings longer than this are fingerprinted by their hash, not written into the request JSON. */
+const REQUEST_INLINE_MAX = 1024;
+
+/**
+ * A fingerprint of a mutation's arguments: the same call always gives the same hash, and a
+ * string or its UTF-8 bytes count as the same content.
+ */
+async function requestHashOf(op: string, branch: string, path: string, args: readonly unknown[]): Promise<string> {
+  const parts: unknown[] = [];
+  for (const a of args) {
+    if (a instanceof Uint8Array) parts.push({ bytes: await sha256Hex(a) });
+    else if (typeof a === "string" && a.length > REQUEST_INLINE_MAX) parts.push({ bytes: await sha256Hex(UTF8_ENC.encode(a)) });
+    else if (typeof a === "string") parts.push({ text: a });
+    else parts.push(a ?? null);
+  }
+  return sha256Hex(UTF8_ENC.encode(JSON.stringify([op, branch, path, parts])));
+}
+
 /** Bytes a write already has in hand, so the search index need not read them back. */
 interface IndexHint {
   contentHash: string;
@@ -336,6 +378,8 @@ export class LinuxVfsEngine {
   private indexQueue: Promise<void> = Promise.resolve();
   /** Tail of the queue of read-modify-write updates per `branch\0path`, so they run one at a time. */
   private readonly updateLocks = new Map<string, Promise<unknown>>();
+  /** Tail of the queue of calls per idempotency key, so a key is checked and used by one call at a time. */
+  private readonly idempotencyLocks = new Map<string, Promise<unknown>>();
 
   constructor(opts: VfsOptions) {
     this.workspaceId = opts.workspaceId;
@@ -1557,48 +1601,149 @@ export class LinuxVfsEngine {
    *  3. Commit inode + dentry + chunk manifest + `blobs` rows atomically in 1 SQLite tx,
    *     verifying `expectedVersion` (optimistic concurrency -> EAGAIN).
    */
-  private checkIdempotency<T>(key: string | undefined, op: string, branch: string, path: string): T | null {
-    if (!key) return null;
-    const row = this.sql.first<{ op: string; branch: string; path: string; result_json: string }>(
-      "SELECT op, branch, path, result_json FROM idempotency_keys WHERE key = ?",
-      key,
+  /**
+   * The result stored under an idempotency key, or null when the key is unused. A key used for
+   * another operation, branch or path, or for the same operation with different arguments, is
+   * refused with EEXIST rather than replayed.
+   */
+  private lookupIdempotency<T>(claim: Omit<IdempotencyClaim, "shape" | "recorded">): { result: T } | null {
+    const row = this.sql.first<{ op: string; branch: string; path: string; result_json: string; request_hash: string | null }>(
+      "SELECT op, branch, path, result_json, request_hash FROM idempotency_keys WHERE key = ?",
+      claim.key,
     );
     if (!row) return null;
-    if (row.op !== op || row.branch !== branch || row.path !== path) {
+    if (row.op !== claim.op || row.branch !== claim.branch || row.path !== claim.path) {
       throw new PosixError(
         "EEXIST",
-        `idempotency key '${key}' already used for ${row.op} on ${row.branch}:${row.path}`,
-        { path, syscall: op },
+        `idempotency key '${claim.key}' already used for ${row.op} on ${row.branch}:${row.path}`,
+        { path: claim.path, syscall: claim.op },
       );
     }
-    return JSON.parse(row.result_json) as T;
+    // Rows written before schema version 3 carry no hash and replay as before.
+    if (row.request_hash !== null && row.request_hash !== claim.requestHash) {
+      throw new PosixError(
+        "EEXIST",
+        `idempotency key '${claim.key}' already used for a different ${row.op} request on ${row.branch}:${row.path}`,
+        { path: claim.path, syscall: claim.op },
+      );
+    }
+    return { result: JSON.parse(row.result_json) as T };
   }
 
-  private saveIdempotency(key: string | undefined, op: string, branch: string, path: string, result: unknown): void {
-    if (!key) return;
+  /** Inside a commit: roll it back if another writer recorded this key first. */
+  private assertKeyUnused(claim: IdempotencyClaim): void {
+    if (this.sql.first("SELECT 1 AS hit FROM idempotency_keys WHERE key = ?", claim.key)) throw new IdempotentReplay();
+  }
+
+  private recordIdempotency(claim: IdempotencyClaim, result: unknown, seq: number | null): void {
     this.sql.run(
-      `INSERT OR IGNORE INTO idempotency_keys (key, op, branch, path, result_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      key,
-      op,
-      branch,
-      path,
+      `INSERT INTO idempotency_keys (key, op, branch, path, result_json, created_at, request_hash, seq)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      claim.key,
+      claim.op,
+      claim.branch,
+      claim.path,
       JSON.stringify(result),
       this.now(),
+      claim.requestHash,
+      seq,
     );
+    claim.recorded = true;
+  }
+
+  /**
+   * Run a mutation at most once per idempotency key. A call with a key the workspace has
+   * already seen for the same request gets the first result back and changes nothing.
+   *
+   * - Calls with the same key on this engine run one at a time, so the second sees the first's record.
+   * - `run` gets a claim to hand to the write that commits the change. That write records the
+   *   key in its own transaction, so another engine racing with the same key either sees the
+   *   record and replays it, or rolls back and replays the winner's result.
+   * - A mutation that commits nothing (an update that changed no bytes) or whose last write
+   *   cannot carry the claim is recorded right after it returns.
+   *
+   * `request` lists the arguments that make two calls the same call: what gets written and the
+   * version expected, not side options like `createParents` or `mode`. `shape` turns the stat
+   * the write committed into the value the method returns.
+   */
+  private async once<T>(
+    opts: WriteOptions | undefined,
+    op: { name: string; branch: string; path: string; access?: string[]; request: readonly unknown[] },
+    run: (claim: IdempotencyClaim | undefined) => Promise<Stat>,
+    shape: (stat: Stat) => T,
+  ): Promise<T> {
+    const key = opts?.idempotencyKey;
+    if (!key) return shape(await run(undefined));
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    // A caller who may not write here gets no stored result either.
+    for (const path of op.access ?? [op.path]) {
+      assertAccess(actor, "write", { path, branch: op.branch, syscall: op.name });
+    }
+    const requestHash = await requestHashOf(op.name, op.branch, op.path, op.request);
+    const claim: IdempotencyClaim = {
+      key,
+      op: op.name,
+      branch: op.branch,
+      path: op.path,
+      requestHash,
+      shape,
+      recorded: false,
+    };
+    return this.serialized(this.idempotencyLocks, key, async () => {
+      const replay = this.lookupIdempotency<T>(claim);
+      if (replay) return replay.result;
+      let stat: Stat;
+      try {
+        stat = await run(claim);
+      } catch (e) {
+        if (!(e instanceof IdempotentReplay)) throw e;
+        const winner = this.lookupIdempotency<T>(claim);
+        if (!winner) throw new PosixError("EAGAIN", `idempotency key '${key}' changed during the write`, { path: op.path, syscall: op.name });
+        return winner.result;
+      }
+      const out = shape(stat);
+      if (!claim.recorded) {
+        this.sql.transaction(() => {
+          const winner = this.lookupIdempotency<T>(claim);
+          if (!winner) this.recordIdempotency(claim, out, this.headSeqOf(op.branch));
+        });
+      }
+      return out;
+    });
+  }
+
+  /** Run `task` after every earlier task queued under the same key in `locks`. */
+  private serialized<T>(locks: Map<string, Promise<unknown>>, key: string, task: () => Promise<T>): Promise<T> {
+    const previous = locks.get(key) ?? Promise.resolve();
+    const result = previous.then(task, task);
+    const tail = result.catch(() => {});
+    locks.set(key, tail);
+    void tail.then(() => {
+      if (locks.get(key) === tail) locks.delete(key);
+    });
+    return result;
   }
 
   async writeFile(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
+    const branch = opts?.branch ?? this.config.defaultBranch;
+    const norm = normalizePath(rawPath);
+    const data = typeof content === "string" ? UTF8_ENC.encode(content) : content;
+    return this.once(
+      opts,
+      { name: "writeFile", branch, path: norm, request: [data, opts?.expectedVersion] },
+      (claim) => this.commitWrite(norm, data, opts, claim),
+      (stat) => stat,
+    );
+  }
+
+  /** The write itself. `claim`, when given, is recorded in the same transaction as the commit. */
+  private async commitWrite(rawPath: string, data: Uint8Array, opts: WriteOptions | undefined, claim?: IdempotencyClaim): Promise<Stat> {
     const branchName = opts?.branch ?? this.config.defaultBranch;
     const actor = opts?.actor ?? DEFAULT_ACTOR;
     const norm = normalizePath(rawPath);
     assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "write" });
     if (norm === "/") throw new PosixError("EISDIR", "cannot write to root directory", { path: "/", syscall: "write" });
 
-    const cached = this.checkIdempotency<Stat>(opts?.idempotencyKey, "writeFile", branchName, norm);
-    if (cached) return cached;
-
-    const data = typeof content === "string" ? UTF8_ENC.encode(content) : content;
     const isInline = data.byteLength <= this.inlineThreshold;
 
     let contentHash: string;
@@ -1646,6 +1791,8 @@ export class LinuxVfsEngine {
       }
 
       stat = this.sql.transaction(() => {
+        // First: if another engine already used this key, nothing below may run.
+        if (claim) this.assertKeyUnused(claim);
         const branch = this.getBranch(branchName);
         this.checkWriteLock(branch.id, norm, actor);
         if (opts?.createParents) this.ensureParentsInTx(branch.id, dirname(norm), actor);
@@ -1746,7 +1893,7 @@ export class LinuxVfsEngine {
         this.audit(actor, branchName, "write", norm, `${data.byteLength}B (${isInline ? "inline" : `${chunkRecords.length} chunks`})`);
         committedRow = { ...nextRow, branch_id: branch.id, seq };
         const outStat = this.toStat(committedRow);
-        this.saveIdempotency(opts?.idempotencyKey, "writeFile", branchName, norm, outStat);
+        if (claim) this.recordIdempotency(claim, claim.shape(outStat), seq);
         return outStat;
       });
 
@@ -1873,7 +2020,8 @@ export class LinuxVfsEngine {
    *
    * `update` gets the current bytes, or null when the file does not exist (only when
    * `allowMissing`; otherwise the read fails with ENOENT), and returns the new content,
-   * or null to leave the file as it is.
+   * or null to leave the file as it is. `claim` is an idempotency key from `once`, recorded
+   * by the write that commits the change.
    */
   private async updateFile(
     rawPath: string,
@@ -1881,6 +2029,7 @@ export class LinuxVfsEngine {
     opts: WriteOptions | undefined,
     behavior: { retry: boolean; allowMissing: boolean },
     update: (current: Uint8Array | null) => Uint8Array | string | null,
+    claim?: IdempotencyClaim,
   ): Promise<Stat> {
     const branchName = opts?.branch ?? this.config.defaultBranch;
     const actor = opts?.actor ?? DEFAULT_ACTOR;
@@ -1901,13 +2050,13 @@ export class LinuxVfsEngine {
         const next = update(current.data);
         if (next === null) return this.stat(norm, { branch: branchName, actor });
         try {
-          return await this.writeFile(norm, next, {
-            ...opts,
-            branch: branchName,
-            actor,
-            expectedVersion: current.version,
-            idempotencyKey: undefined,
-          });
+          const bytes = typeof next === "string" ? UTF8_ENC.encode(next) : next;
+          return await this.commitWrite(
+            norm,
+            bytes,
+            { ...opts, branch: branchName, actor, expectedVersion: current.version, idempotencyKey: undefined },
+            claim,
+          );
         } catch (e) {
           if (!(attempt < attempts && e instanceof PosixError && e.code === "EAGAIN")) throw e;
           // A short random wait so two writers retrying in step do not keep colliding.
@@ -1916,14 +2065,7 @@ export class LinuxVfsEngine {
       }
     };
 
-    const previous = this.updateLocks.get(key) ?? Promise.resolve();
-    const result = previous.then(run, run);
-    const tail = result.catch(() => {});
-    this.updateLocks.set(key, tail);
-    void tail.then(() => {
-      if (this.updateLocks.get(key) === tail) this.updateLocks.delete(key);
-    });
-    return result;
+    return this.serialized(this.updateLocks, key, run);
   }
 
   /** A file's bytes and version, read from one inode so the two always agree. Version 0 = missing. */
@@ -1951,56 +2093,77 @@ export class LinuxVfsEngine {
 
   async pwrite(rawPath: string, chunk: Uint8Array, offset: number, opts?: WriteOptions): Promise<Stat> {
     if (offset < 0) throw new PosixError("EINVAL", "negative offset", { path: rawPath, syscall: "pwrite" });
-    return this.idempotent(opts, "pwrite", rawPath, () =>
-      this.updateFile(rawPath, "pwrite", opts, { retry: true, allowMissing: true }, (existing) => {
-        const cur = existing ?? new Uint8Array(0);
-        const merged = new Uint8Array(Math.max(cur.byteLength, offset + chunk.byteLength));
-        merged.set(cur, 0);
-        merged.set(chunk, offset);
-        return merged;
-      }),
+    return this.once(
+      opts,
+      { name: "pwrite", branch: this.branchOf(opts), path: normalizePath(rawPath), request: [chunk, offset, opts?.expectedVersion] },
+      (claim) =>
+        this.updateFile(
+          rawPath,
+          "pwrite",
+          opts,
+          { retry: true, allowMissing: true },
+          (existing) => {
+            const cur = existing ?? new Uint8Array(0);
+            const merged = new Uint8Array(Math.max(cur.byteLength, offset + chunk.byteLength));
+            merged.set(cur, 0);
+            merged.set(chunk, offset);
+            return merged;
+          },
+          claim,
+        ),
+      (stat) => stat,
     );
   }
 
   async appendFile(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
     const chunk = typeof content === "string" ? UTF8_ENC.encode(content) : content;
-    return this.idempotent(opts, "appendFile", rawPath, () =>
-      this.updateFile(rawPath, "append", opts, { retry: true, allowMissing: true }, (existing) => {
-        const cur = existing ?? new Uint8Array(0);
-        const next = new Uint8Array(cur.byteLength + chunk.byteLength);
-        next.set(cur, 0);
-        next.set(chunk, cur.byteLength);
-        return next;
-      }),
+    return this.once(
+      opts,
+      { name: "appendFile", branch: this.branchOf(opts), path: normalizePath(rawPath), request: [chunk, opts?.expectedVersion] },
+      (claim) =>
+        this.updateFile(
+          rawPath,
+          "append",
+          opts,
+          { retry: true, allowMissing: true },
+          (existing) => {
+            const cur = existing ?? new Uint8Array(0);
+            const next = new Uint8Array(cur.byteLength + chunk.byteLength);
+            next.set(cur, 0);
+            next.set(chunk, cur.byteLength);
+            return next;
+          },
+          claim,
+        ),
+      (stat) => stat,
     );
   }
 
   async truncate(rawPath: string, length = 0, opts?: WriteOptions): Promise<Stat> {
     if (length < 0) throw new PosixError("EINVAL", "negative length", { path: rawPath, syscall: "truncate" });
-    return this.idempotent(opts, "truncate", rawPath, () =>
-      this.updateFile(rawPath, "truncate", opts, { retry: true, allowMissing: false }, (existing) => {
-        const cur = existing ?? new Uint8Array(0);
-        const next = new Uint8Array(length);
-        next.set(cur.subarray(0, Math.min(cur.byteLength, length)), 0);
-        return next;
-      }),
+    return this.once(
+      opts,
+      { name: "truncate", branch: this.branchOf(opts), path: normalizePath(rawPath), request: [length, opts?.expectedVersion] },
+      (claim) =>
+        this.updateFile(
+          rawPath,
+          "truncate",
+          opts,
+          { retry: true, allowMissing: false },
+          (existing) => {
+            const cur = existing ?? new Uint8Array(0);
+            const next = new Uint8Array(length);
+            next.set(cur.subarray(0, Math.min(cur.byteLength, length)), 0);
+            return next;
+          },
+          claim,
+        ),
+      (stat) => stat,
     );
   }
 
-  /** Run a mutation once per idempotency key: a retry with the same key gets the first result back. */
-  private async idempotent<T>(
-    opts: WriteOptions | undefined,
-    op: string,
-    rawPath: string,
-    run: () => Promise<T>,
-  ): Promise<T> {
-    const branch = opts?.branch ?? this.config.defaultBranch;
-    const norm = normalizePath(rawPath);
-    const cached = this.checkIdempotency<T>(opts?.idempotencyKey, op, branch, norm);
-    if (cached) return cached;
-    const out = await run();
-    this.saveIdempotency(opts?.idempotencyKey, op, branch, norm, out);
-    return out;
+  private branchOf(opts: { branch?: string } | undefined): string {
+    return opts?.branch ?? this.config.defaultBranch;
   }
 
   /** Atomic search-and-replace patch inside a text file (with optimistic version guard). */
@@ -2010,13 +2173,13 @@ export class LinuxVfsEngine {
     newString: string,
     opts?: WriteOptions & { replaceAll?: boolean },
   ): Promise<{ stat: Stat; replacements: number }> {
-    const branch = opts?.branch ?? this.config.defaultBranch;
+    const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
-    const cached = this.checkIdempotency<{ stat: Stat; replacements: number }>(opts?.idempotencyKey, "editFile", branch, norm);
-    if (cached) return cached;
-
     let replacements = 0;
-    const nextStat = await this.updateFile(norm, "edit", opts, { retry: false, allowMissing: false }, (bytes) => {
+    return this.once(
+      opts,
+      { name: "editFile", branch, path: norm, request: [oldString, newString, opts?.replaceAll ?? false, opts?.expectedVersion] },
+      (claim) => this.updateFile(norm, "edit", opts, { retry: false, allowMissing: false }, (bytes) => {
       const text = UTF8_DEC.decode(bytes!);
       if (!oldString || !text.includes(oldString)) {
         throw new PosixError("EINVAL", "target text not found in file", { path: norm, syscall: "edit" });
@@ -2029,10 +2192,9 @@ export class LinuxVfsEngine {
       replacements = 1;
       // A function replacement keeps `$&` and friends in newString literal.
       return text.replace(oldString, () => newString);
-    });
-    const out = { stat: nextStat, replacements };
-    this.saveIdempotency(opts?.idempotencyKey, "editFile", branch, norm, out);
-    return out;
+    }, claim),
+      (stat) => ({ stat, replacements }),
+    );
   }
 
   /* ==================== Linux Search Tools: find, glob, grep, tree ==================== */
@@ -2282,6 +2444,9 @@ export class LinuxVfsEngine {
         this.sql.run(`DELETE FROM ${table} WHERE branch_id = ?`, b.id);
       }
       this.sql.run("DELETE FROM branches WHERE id = ?", b.id);
+      // A key used on this branch must not replay a result from a branch that no longer exists
+      // when a new branch takes the same name.
+      this.sql.run("DELETE FROM idempotency_keys WHERE branch = ?", name);
       this.audit(actor, name, "delete_branch", "/");
     });
     if (filesBefore) {
@@ -2444,9 +2609,11 @@ export class LinuxVfsEngine {
 
       this.reconcileTrash(bid, ts);
       // Writes made after the snapshot were rewound; let an agent's retry apply them again.
+      // Keys carry their commit's seq; rows from before schema version 3 fall back to time.
       this.sql.run(
-        "DELETE FROM idempotency_keys WHERE branch = ? AND created_at > ?",
+        "DELETE FROM idempotency_keys WHERE branch = ? AND (seq > ? OR (seq IS NULL AND created_at > ?))",
         branch.name,
+        snap.seq,
         snap.created_at,
       );
       this.audit(actor, branch.name, "restore", "/", `${snapshotName}@${snap.seq}`);
@@ -3207,19 +3374,14 @@ export class LinuxVfsEngine {
     rawPath: string,
     opts: WriteOptions & { startLine: number; endLine: number; replacement: string },
   ): Promise<{ stat: Stat; oldLineCount: number; newLineCount: number }> {
-    const branch = opts.branch ?? this.config.defaultBranch;
+    const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
-    const cached = this.checkIdempotency<{ stat: Stat; oldLineCount: number; newLineCount: number }>(
-      opts.idempotencyKey,
-      "editLines",
-      branch,
-      norm,
-    );
-    if (cached) return cached;
-
     const repLines = opts.replacement === "" ? [] : opts.replacement.split("\n");
     let removed = 0;
-    const nextStat = await this.updateFile(norm, "editLines", opts, { retry: false, allowMissing: false }, (bytes) => {
+    return this.once(
+      opts,
+      { name: "editLines", branch, path: norm, request: [opts.startLine, opts.endLine, opts.replacement, opts.expectedVersion] },
+      (claim) => this.updateFile(norm, "editLines", opts, { retry: false, allowMissing: false }, (bytes) => {
       const text = UTF8_DEC.decode(bytes!);
       const lines = text === "" ? [] : text.split("\n");
       const s = Math.max(1, Math.floor(opts.startLine));
@@ -3233,10 +3395,9 @@ export class LinuxVfsEngine {
       removed = Math.max(0, e - s + 1);
       lines.splice(s - 1, removed, ...repLines);
       return lines.join("\n");
-    });
-    const out = { stat: nextStat, oldLineCount: removed, newLineCount: repLines.length };
-    this.saveIdempotency(opts.idempotencyKey, "editLines", branch, norm, out);
-    return out;
+    }, claim),
+      (stat) => ({ stat, oldLineCount: removed, newLineCount: repLines.length }),
+    );
   }
 
   /** Insert lines after `afterLine` (use `afterLine: 0` to prepend at the top of the file). */
@@ -3244,27 +3405,29 @@ export class LinuxVfsEngine {
     rawPath: string,
     opts: WriteOptions & { afterLine: number; content: string },
   ): Promise<{ stat: Stat; insertedLines: number }> {
-    const branch = opts.branch ?? this.config.defaultBranch;
+    const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
-    const cached = this.checkIdempotency<{ stat: Stat; insertedLines: number }>(
-      opts.idempotencyKey,
-      "insertLines",
-      branch,
-      norm,
-    );
-    if (cached) return cached;
-
     const add = opts.content.split("\n");
-    const nextStat = await this.updateFile(norm, "insertLines", opts, { retry: false, allowMissing: false }, (bytes) => {
-      const text = UTF8_DEC.decode(bytes!);
-      const lines = text === "" ? [] : text.split("\n");
-      const at = Math.max(0, Math.min(lines.length, Math.floor(opts.afterLine)));
-      lines.splice(at, 0, ...add);
-      return lines.join("\n");
-    });
-    const out = { stat: nextStat, insertedLines: add.length };
-    this.saveIdempotency(opts.idempotencyKey, "insertLines", branch, norm, out);
-    return out;
+    return this.once(
+      opts,
+      { name: "insertLines", branch, path: norm, request: [opts.afterLine, opts.content, opts.expectedVersion] },
+      (claim) =>
+        this.updateFile(
+          norm,
+          "insertLines",
+          opts,
+          { retry: false, allowMissing: false },
+          (bytes) => {
+            const text = UTF8_DEC.decode(bytes!);
+            const lines = text === "" ? [] : text.split("\n");
+            const at = Math.max(0, Math.min(lines.length, Math.floor(opts.afterLine)));
+            lines.splice(at, 0, ...add);
+            return lines.join("\n");
+          },
+          claim,
+        ),
+      (stat) => ({ stat, insertedLines: add.length }),
+    );
   }
 
   /** Delete exact 1-indexed lines `[startLine, endLine]` atomically. */
@@ -3637,27 +3800,29 @@ export class LinuxVfsEngine {
 
   /** Prepend UTF-8 text or bytes to the beginning of a file (creating it if missing). */
   async prepend(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
-    const branch = opts?.branch ?? this.config.defaultBranch;
+    const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
-    const cached = this.checkIdempotency<Stat>(opts?.idempotencyKey, "prepend", branch, norm);
-    if (cached) return cached;
-
     const prefix = typeof content === "string" ? UTF8_ENC.encode(content) : content;
-    const stat = await this.updateFile(
-      norm,
-      "prepend",
-      { ...opts, createParents: opts?.createParents ?? true },
-      { retry: true, allowMissing: true },
-      (existing) => {
-        const cur = existing ?? new Uint8Array(0);
-        const next = new Uint8Array(prefix.byteLength + cur.byteLength);
-        next.set(prefix, 0);
-        next.set(cur, prefix.byteLength);
-        return next;
-      },
+    return this.once(
+      opts,
+      { name: "prepend", branch, path: norm, request: [prefix, opts?.expectedVersion] },
+      (claim) =>
+        this.updateFile(
+          norm,
+          "prepend",
+          { ...opts, createParents: opts?.createParents ?? true },
+          { retry: true, allowMissing: true },
+          (existing) => {
+            const cur = existing ?? new Uint8Array(0);
+            const next = new Uint8Array(prefix.byteLength + cur.byteLength);
+            next.set(prefix, 0);
+            next.set(cur, prefix.byteLength);
+            return next;
+          },
+          claim,
+        ),
+      (stat) => stat,
     );
-    this.saveIdempotency(opts?.idempotencyKey, "prepend", branch, norm, stat);
-    return stat;
   }
 
   /** Move exact 1-indexed lines `[startLine..endLine]` from `srcPath` to `dstPath` (supports same-file or cross-file moves). */
@@ -3677,71 +3842,73 @@ export class LinuxVfsEngine {
     const dstBranch = opts.targetBranch ?? opts.branch ?? this.config.defaultBranch;
     const srcNorm = normalizePath(srcPath);
     const dstNorm = normalizePath(dstPath);
-    const cached = this.checkIdempotency<{ srcStat: Stat; dstStat: Stat; movedLines: number; content: string }>(
-      opts.idempotencyKey,
-      "moveLines",
-      dstBranch,
-      `${srcNorm}->${dstNorm}`,
+    type MoveResult = { srcStat: Stat; dstStat: Stat; movedLines: number; content: string };
+    const sameFile = srcNorm === dstNorm && srcBranch === dstBranch;
+    let extracted: string[] = [];
+    let copied: { stat: Stat; copiedLines: number; content: string } | undefined;
+    return this.once<MoveResult>(
+      opts,
+      {
+        name: "moveLines",
+        branch: dstBranch,
+        path: `${srcNorm}->${dstNorm}`,
+        access: [sameFile ? srcNorm : dstNorm],
+        request: [srcBranch, opts.startLine, opts.endLine, opts.insertMode, opts.insertAfterLine, opts.expectedVersion],
+      },
+      async (claim) => {
+        if (sameFile) {
+          return this.updateFile(
+            srcNorm,
+            "moveLines",
+            { branch: srcBranch, expectedVersion: opts.expectedVersion, actor: opts.actor },
+            { retry: false, allowMissing: false },
+            (bytes) => {
+              const text = UTF8_DEC.decode(bytes!);
+              const lines = text === "" ? [] : text.split("\n");
+              const s = Math.max(1, Math.floor(opts.startLine));
+              const e = Math.min(lines.length, Math.floor(opts.endLine));
+              if (s > lines.length || e < s) {
+                throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine}`, {
+                  path: srcNorm,
+                  syscall: "moveLines",
+                });
+              }
+              extracted = lines.splice(s - 1, e - s + 1);
+              let insertAt = lines.length;
+              if (opts.insertMode === "insert") {
+                const rawAfter = Math.max(0, Math.floor(opts.insertAfterLine ?? 0));
+                // Adjust target index if lines above it were removed
+                insertAt = rawAfter >= e ? rawAfter - extracted.length : Math.min(rawAfter, lines.length);
+              } else if (opts.insertMode === "overwrite") {
+                lines.length = 0;
+                insertAt = 0;
+              }
+              lines.splice(Math.max(0, Math.min(lines.length, insertAt)), 0, ...extracted);
+              return lines.join("\n");
+            },
+            claim,
+          );
+        }
+        // Two files, two commits: the key is recorded once both have landed.
+        copied = await this.copyLines(srcNorm, dstNorm, {
+          ...opts,
+          sourceBranch: srcBranch,
+          targetBranch: dstBranch,
+          idempotencyKey: undefined,
+        });
+        const deleted = await this.deleteLines(srcNorm, {
+          branch: srcBranch,
+          startLine: opts.startLine,
+          endLine: opts.endLine,
+          actor: opts.actor,
+        });
+        return deleted.stat;
+      },
+      (stat) =>
+        copied
+          ? { srcStat: stat, dstStat: copied.stat, movedLines: copied.copiedLines, content: copied.content }
+          : { srcStat: stat, dstStat: stat, movedLines: extracted.length, content: extracted.join("\n") },
     );
-    if (cached) return cached;
-
-    if (srcNorm === dstNorm && srcBranch === dstBranch) {
-      let extracted: string[] = [];
-      const stat = await this.updateFile(
-        srcNorm,
-        "moveLines",
-        { branch: srcBranch, expectedVersion: opts.expectedVersion, actor: opts.actor },
-        { retry: false, allowMissing: false },
-        (bytes) => {
-          const text = UTF8_DEC.decode(bytes!);
-          const lines = text === "" ? [] : text.split("\n");
-          const s = Math.max(1, Math.floor(opts.startLine));
-          const e = Math.min(lines.length, Math.floor(opts.endLine));
-          if (s > lines.length || e < s) {
-            throw new PosixError("EINVAL", `invalid line range ${opts.startLine}..${opts.endLine}`, {
-              path: srcNorm,
-              syscall: "moveLines",
-            });
-          }
-          extracted = lines.splice(s - 1, e - s + 1);
-          let insertAt = lines.length;
-          if (opts.insertMode === "insert") {
-            const rawAfter = Math.max(0, Math.floor(opts.insertAfterLine ?? 0));
-            // Adjust target index if lines above it were removed
-            insertAt = rawAfter >= e ? rawAfter - extracted.length : Math.min(rawAfter, lines.length);
-          } else if (opts.insertMode === "overwrite") {
-            lines.length = 0;
-            insertAt = 0;
-          }
-          lines.splice(Math.max(0, Math.min(lines.length, insertAt)), 0, ...extracted);
-          return lines.join("\n");
-        },
-      );
-      const result = { srcStat: stat, dstStat: stat, movedLines: extracted.length, content: extracted.join("\n") };
-      this.saveIdempotency(opts.idempotencyKey, "moveLines", dstBranch, `${srcNorm}->${dstNorm}`, result);
-      return result;
-    }
-
-    const copied = await this.copyLines(srcNorm, dstNorm, {
-      ...opts,
-      sourceBranch: srcBranch,
-      targetBranch: dstBranch,
-      idempotencyKey: undefined,
-    });
-    const deleted = await this.deleteLines(srcNorm, {
-      branch: srcBranch,
-      startLine: opts.startLine,
-      endLine: opts.endLine,
-      actor: opts.actor,
-    });
-    const result = {
-      srcStat: deleted.stat,
-      dstStat: copied.stat,
-      movedLines: copied.copiedLines,
-      content: copied.content,
-    };
-    this.saveIdempotency(opts.idempotencyKey, "moveLines", dstBranch, `${srcNorm}->${dstNorm}`, result);
-    return result;
   }
 
   /** Preview applying a standard unified diff (`@@ -a,b +c,d @@`) to a file without committing. */
@@ -3855,32 +4022,25 @@ export class LinuxVfsEngine {
     unifiedDiff: string,
     opts?: WriteOptions,
   ): Promise<{ stat: Stat; hunksApplied: number; added: number; removed: number }> {
-    const branch = opts?.branch ?? this.config.defaultBranch;
+    const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
-    const cached = this.checkIdempotency<{ stat: Stat; hunksApplied: number; added: number; removed: number }>(
-      opts?.idempotencyKey,
-      "applyPatch",
-      branch,
-      norm,
+    let preview: { hunksApplied: number; added: number; removed: number } | undefined;
+    return this.once(
+      opts,
+      { name: "applyPatch", branch, path: norm, request: [unifiedDiff, opts?.expectedVersion] },
+      async (claim) => {
+        const st = this.stat(norm, { branch, actor: opts?.actor });
+        const p = await this.previewPatch(norm, unifiedDiff, { branch, actor: opts?.actor });
+        preview = p;
+        return this.commitWrite(
+          norm,
+          UTF8_ENC.encode(p.previewContent),
+          { ...opts, branch, expectedVersion: opts?.expectedVersion ?? st.version, idempotencyKey: undefined },
+          claim,
+        );
+      },
+      (stat) => ({ stat, hunksApplied: preview!.hunksApplied, added: preview!.added, removed: preview!.removed }),
     );
-    if (cached) return cached;
-
-    const st = this.stat(norm, { branch, actor: opts?.actor });
-    const preview = await this.previewPatch(norm, unifiedDiff, { branch, actor: opts?.actor });
-    const nextStat = await this.writeFile(norm, preview.previewContent, {
-      ...opts,
-      branch,
-      expectedVersion: opts?.expectedVersion ?? st.version,
-      idempotencyKey: undefined,
-    });
-    const res = {
-      stat: nextStat,
-      hunksApplied: preview.hunksApplied,
-      added: preview.added,
-      removed: preview.removed,
-    };
-    this.saveIdempotency(opts?.idempotencyKey, "applyPatch", branch, norm, res);
-    return res;
   }
 
   /** Compute or retrieve the SHA-256 content integrity digest of a file. */

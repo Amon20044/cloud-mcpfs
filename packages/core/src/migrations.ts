@@ -17,7 +17,7 @@ import type { SqlAdapter } from "./storage.ts";
  */
 
 /** The schema version this build of Cloud MCPFS creates and expects. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const VERSION_KEY = "schema_version";
 
@@ -148,8 +148,28 @@ const migration2: Migration = {
   },
 };
 
+/* ==================== Migration 3: idempotency request hash and commit seq ==================== */
+
+/**
+ * Adds `request_hash` and `seq` to `idempotency_keys`. Old rows keep NULL in both: they replay
+ * without a request check, and restore falls back to their timestamp.
+ */
+const migration3: Migration = {
+  version: 3,
+  name: "0003_idempotency_request_hash_and_seq",
+  up({ sql }) {
+    // Read the table's own CREATE statement: sqlite_master is readable on every backend, while
+    // pragma table functions are not allowed on all of them.
+    const ddl =
+      sql.first<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'")?.sql ?? "";
+    if (!/\brequest_hash\b/.test(ddl)) sql.exec("ALTER TABLE idempotency_keys ADD COLUMN request_hash TEXT");
+    if (!/\bseq\b/.test(ddl)) sql.exec("ALTER TABLE idempotency_keys ADD COLUMN seq INTEGER");
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_idempotency_keys_branch ON idempotency_keys(branch)");
+  },
+};
+
 /** Every migration, oldest first. Version 1 is the schema released before versioning. */
-export const MIGRATIONS: readonly Migration[] = [migration2];
+export const MIGRATIONS: readonly Migration[] = [migration2, migration3];
 
 /* ==================== Runner ==================== */
 
