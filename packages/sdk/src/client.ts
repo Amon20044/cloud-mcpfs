@@ -28,7 +28,7 @@ import {
   type StatFs,
   type TrashEntry,
   type WcResult,
-} from "@mcpfs/core";
+} from "@cloud-mcpfs/core";
 
 export interface McpfsClientOptions {
   baseUrl: string;

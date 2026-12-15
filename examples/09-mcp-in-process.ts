@@ -7,7 +7,7 @@
  *
  *   pnpm start 09-mcp-in-process.ts
  */
-import type { JsonRpcRequest } from "@mcpfs/core";
+import type { JsonRpcRequest } from "@cloud-mcpfs/core";
 import { expect, openDrive, show, step, title } from "./_shared/drive.ts";
 
 const drive = openDrive();

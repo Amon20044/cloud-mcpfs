@@ -101,7 +101,7 @@ if (cloud) {
 }
 
 md.push(
-  "## 3. Local Linux VFS Kernel & FastCDC Benchmarks (`@mcpfs/core` + SQLite)",
+  "## 3. Local Linux VFS Kernel & FastCDC Benchmarks (`@cloud-mcpfs/core` + SQLite)",
   "",
   "| Operation | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | Bandwidth (MB/s) |",
   "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",

@@ -53,9 +53,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # The Worker imports @mcpfs/core through its built types.
-      - run: pnpm --filter @mcpfs/core build
-      - run: pnpm --filter @mcpfs/worker typecheck
+      # The Worker imports @cloud-mcpfs/core through its built types.
+      - run: pnpm --filter @cloud-mcpfs/core build
+      - run: pnpm --filter @cloud-mcpfs/worker typecheck
       - name: wrangler deploy --dry-run
         working-directory: packages/worker
         run: pnpm exec wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker-bundle"
@@ -97,7 +97,7 @@ jobs:
       - if: env.HAS_CF_SECRETS == 'true'
         run: pnpm install --frozen-lockfile
       - if: env.HAS_CF_SECRETS == 'true'
-        run: pnpm --filter @mcpfs/core build
+        run: pnpm --filter @cloud-mcpfs/core build
       - name: wrangler deploy
         if: env.HAS_CF_SECRETS == 'true'
         working-directory: packages/worker

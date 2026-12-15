@@ -2,6 +2,6 @@
 
 **Fixed:** `McpfsClient.mcpCall` returns what the tool returned. A remote `fs_read` used to give `{ value: "..." }` where a local call gave the string; remote and local calls through `createToolExecutor` now return the same value.
 
-**Added:** `toolResult` and `unwrapToolResult` in `@mcpfs/core`, for servers and clients that build or read tools/call results themselves.
+**Added:** `toolResult` and `unwrapToolResult` in `@cloud-mcpfs/core`, for servers and clients that build or read tools/call results themselves.
 
 **Changed:** A client that read a list straight from `structuredContent` now reads `structuredContent.items`, or calls `unwrapToolResult`.

@@ -49,8 +49,9 @@ jobs:
       - name: Pack publishable packages
         run: |
           mkdir -p dist-pack
-          pnpm -r --filter @mcpfs/core --filter @mcpfs/sdk --filter @mcpfs/cli pack --pack-destination dist-pack
+          pnpm -r --filter @cloud-mcpfs/core --filter @cloud-mcpfs/sdk --filter @cloud-mcpfs/cli pack --pack-destination dist-pack
           node scripts/ci/check-tarballs.mjs dist-pack
+          node scripts/ci/smoke-packed.mjs dist-pack
       - uses: actions/upload-artifact@v4
         with:
           name: packages
@@ -117,4 +118,4 @@ jobs:
         run: |
           tag=latest
           case "$TAG" in *-*) tag=next ;; esac
-          pnpm -r --filter @mcpfs/core --filter @mcpfs/sdk --filter @mcpfs/cli publish --access public --no-git-checks --tag "$tag"
+          pnpm -r --filter @cloud-mcpfs/core --filter @cloud-mcpfs/sdk --filter @cloud-mcpfs/cli publish --access public --no-git-checks --tag "$tag"

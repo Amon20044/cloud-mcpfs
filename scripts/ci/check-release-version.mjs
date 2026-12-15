@@ -19,4 +19,4 @@ for (const name of packages) {
   }
 }
 if (bad) process.exit(1);
-console.log(`release ${version}: ${packages.map((p) => `@mcpfs/${p}`).join(", ")} agree`);
+console.log(`release ${version}: ${packages.map((p) => `@cloud-mcpfs/${p}`).join(", ")} agree`);

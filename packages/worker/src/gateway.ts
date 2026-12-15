@@ -1,4 +1,4 @@
-import { ApiKeyAuthenticator, apiKeysFromEnv, type ActorContext } from "@mcpfs/core";
+import { ApiKeyAuthenticator, apiKeysFromEnv, type ActorContext } from "@cloud-mcpfs/core";
 
 /**
  * Who is calling, decided once at the edge.

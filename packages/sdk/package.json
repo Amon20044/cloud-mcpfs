@@ -1,7 +1,30 @@
 {
-  "name": "@mcpfs/sdk",
+  "name": "@cloud-mcpfs/sdk",
   "version": "1.0.0",
   "description": "Zero-dependency TypeScript SDK and Node fs.promises adapter for Cloud MCPFS",
+  "license": "MIT",
+  "author": "Amon Sharma <https://heyamon.com>",
+  "homepage": "https://github.com/Amon20044/cloud-mcpfs/tree/main/packages/sdk#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Amon20044/cloud-mcpfs.git",
+    "directory": "packages/sdk"
+  },
+  "bugs": "https://github.com/Amon20044/cloud-mcpfs/issues",
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "filesystem",
+    "posix",
+    "ai-agents",
+    "agent-memory",
+    "sqlite",
+    "cloudflare-r2",
+    "copy-on-write"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -20,6 +43,16 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@mcpfs/core": "workspace:*"
+    "@cloud-mcpfs/core": "workspace:*"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
   }
 }

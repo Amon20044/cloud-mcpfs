@@ -17,7 +17,7 @@
  * Note: the client talks to the Worker's /v1 API. `mcpfs serve` only offers
  * /mcp, so use an MCP client for it (see 11-mcp-http-serve.ts).
  */
-import { createPosixFs, McpfsClient, toMcpServerConfig, toOpenAITools } from "@mcpfs/sdk";
+import { createPosixFs, McpfsClient, toMcpServerConfig, toOpenAITools } from "@cloud-mcpfs/sdk";
 import { expect, note, show, step, title } from "./_shared/drive.ts";
 
 const baseUrl = process.env.MCPFS_URL;

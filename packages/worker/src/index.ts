@@ -1,4 +1,4 @@
-import { encodeKeySegment } from "@mcpfs/core";
+import { encodeKeySegment } from "@cloud-mcpfs/core";
 import { corsOrigin, forwardHeaders, identify } from "./gateway.ts";
 import { McpfsWorkspace, type WorkerEnv } from "./workspace-do.ts";
 

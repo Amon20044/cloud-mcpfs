@@ -8,8 +8,8 @@ export default defineConfig({
     // Tests always run against package sources, so `pnpm test` needs no build first
     // and a test never mixes `src` and `dist` copies of the same class.
     alias: {
-      "@mcpfs/core": src("./packages/core/src/index.ts"),
-      "@mcpfs/sdk": src("./packages/sdk/src/index.ts"),
+      "@cloud-mcpfs/core": src("./packages/core/src/index.ts"),
+      "@cloud-mcpfs/sdk": src("./packages/sdk/src/index.ts"),
     },
   },
   test: {

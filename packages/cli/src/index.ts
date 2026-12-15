@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
-import { McpfsClient } from "@mcpfs/sdk";
+import { McpfsClient } from "@cloud-mcpfs/sdk";
 import {
   ApiKeyAuthenticator,
   apiKeysFromEnv,
@@ -10,7 +10,7 @@ import {
   createSelfHostedMcpfs,
   jsonRpcParseError,
   loadDotEnv,
-} from "@mcpfs/sdk/node";
+} from "@cloud-mcpfs/sdk/node";
 
 function usage(): void {
   console.log(`Cloud MCPFS CLI — Self-Hosted Linux VFS & AI Agent Drive (SQLite + R2/S3)

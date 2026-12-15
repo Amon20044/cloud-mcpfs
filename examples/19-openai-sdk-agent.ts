@@ -11,7 +11,7 @@
  */
 import OpenAI from "openai";
 import type { ChatCompletion, ChatCompletionMessageParam } from "openai/resources/chat/completions";
-import { toOpenAITools } from "@mcpfs/sdk";
+import { toOpenAITools } from "@cloud-mcpfs/sdk";
 import { expect, openDrive, show, step, title } from "./_shared/drive.ts";
 import { describeMode, liveModel, ScriptPlayer, type ScriptedTurn } from "./_shared/script.ts";
 

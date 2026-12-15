@@ -7,8 +7,8 @@
  *
  *   pnpm start 22-multi-agent-sandbox.ts
  */
-import type { ActorContext } from "@mcpfs/core";
-import { createToolExecutor } from "@mcpfs/sdk";
+import type { ActorContext } from "@cloud-mcpfs/core";
+import { createToolExecutor } from "@cloud-mcpfs/sdk";
 import { expect, openDrive, seedProject, show, step, title } from "./_shared/drive.ts";
 
 const drive = openDrive();

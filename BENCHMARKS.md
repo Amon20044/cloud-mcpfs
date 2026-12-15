@@ -34,7 +34,7 @@ Captured once on 2026-12-13 against a Worker deployed from `packages/worker` (th
 
 - **Live 25-agent fork deduplication:** 26 live branches holding 52.00 MiB logical data backed by only **2.00 MiB** physical R2 blobs (**96.15% storage saved**).
 
-## 3. Local Linux VFS Kernel & FastCDC Benchmarks (`@mcpfs/core` + SQLite)
+## 3. Local Linux VFS Kernel & FastCDC Benchmarks (`@cloud-mcpfs/core` + SQLite)
 
 | Operation | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | Bandwidth (MB/s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

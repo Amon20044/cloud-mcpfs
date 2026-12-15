@@ -33,7 +33,7 @@ flowchart TB
     CLI["CLI · Node fs.promises · Linux FUSE3"]
   end
 
-  subgraph Edge["Cloudflare Worker API Gateway (@mcpfs/worker)"]
+  subgraph Edge["Cloudflare Worker API Gateway (@cloud-mcpfs/worker)"]
     AUTH["Bearer Auth + RBAC ActorContext (scopes · prefixes · branches)"]
     ROUTER["Streamable HTTP /mcp · WS /watch · Edge Cache /v1/blobs/:hash"]
   end
@@ -135,7 +135,7 @@ flowchart LR
 Every one of the **67 canonical operations** is defined once in `packages/core/src/mcp.ts` with shared JSON Schemas and POSIX error handling. All 5 framework integrations are thin, zero-dependency projections over that single registry:
 
 ```
-              Canonical Registry (67 Tools in @mcpfs/core)
+              Canonical Registry (67 Tools in @cloud-mcpfs/core)
                      Shared JSON Schema + RBAC + CAS
                                    │
        ┌───────────┬───────────┬───┴───┬───────────┬───────────┐

@@ -8,7 +8,7 @@ import { AIMessage, type BaseMessage } from "@langchain/core/messages";
 import type { ChatResult } from "@langchain/core/outputs";
 import { tool, type StructuredToolInterface } from "@langchain/core/tools";
 import { ChatOpenAI } from "@langchain/openai";
-import { toLangChainTools, type ToolAdapterOptions, type ToolTarget } from "@mcpfs/sdk";
+import { toLangChainTools, type ToolAdapterOptions, type ToolTarget } from "@cloud-mcpfs/sdk";
 import { liveModel, ScriptPlayer, type LiveModel, type ScriptedTurn } from "./script.ts";
 
 /** MCPFS tools as LangChain tools. LangChain accepts the JSON Schema as is. */

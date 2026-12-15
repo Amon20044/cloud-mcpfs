@@ -32,9 +32,14 @@ Nothing below is needed for PR checks; they run without secrets.
    Once the auth fix in the P0 stack is merged, the deployed Worker answers 503 until the
    Worker secret `MCPFS_API_KEYS` is set (`wrangler secret put MCPFS_API_KEYS`, keys of at
    least 16 characters), so set it once per environment before the first deploy.
-4. **npm publishing (off by default):** create the Environment `npm`, add the secret
-   `NPM_TOKEN` (an automation token) and set the repository variable `NPM_PUBLISH=true`.
-   Packages are published with npm provenance.
+4. **npm publishing (off by default):** the packages are `@cloud-mcpfs/core`, `@cloud-mcpfs/sdk`
+   and `@cloud-mcpfs/cli` (the `@mcpfs` scope on npm belongs to an unrelated project).
+   - On npmjs.com, create the free organization `cloud-mcpfs`, so you own the scope.
+   - Create a granular access token with read and write access to that organization's packages.
+   - In GitHub, add it as the secret `NPM_TOKEN` (repository secret, or a secret of the
+     Environment `npm`), and set the repository variable `NPM_PUBLISH=true`.
+   Packages are published publicly with npm provenance. `pnpm publish` turns each
+   `workspace:*` dependency into the released version.
 
 ## Cutting a release
 
@@ -54,6 +59,6 @@ publishing is on, goes out under the `next` dist-tag.
 pnpm install --frozen-lockfile
 pnpm check                                   # build + typecheck + tests
 node scripts/ci/check-release-version.mjs v1.0.0
-pnpm --filter @mcpfs/worker exec wrangler deploy --dry-run --outdir /tmp/worker
+pnpm --filter @cloud-mcpfs/worker exec wrangler deploy --dry-run --outdir /tmp/worker
 node scripts/ci/worker-bundle-size.mjs /tmp/worker/index.js
 ```

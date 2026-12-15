@@ -13,7 +13,7 @@ import {
   type DoStorageLike,
   type R2BucketLike,
   type WatchEvent,
-} from "@mcpfs/core";
+} from "@cloud-mcpfs/core";
 
 export interface WorkerEnv {
   MCPFS_WORKSPACES: DurableObjectNamespace<McpfsWorkspace>;
@@ -22,7 +22,7 @@ export interface WorkerEnv {
   MCPFS_D1?: D1Database;
   /** One key with every scope (named "default"). */
   MCPFS_API_KEY?: string;
-  /** Named keys with scopes, limits and tenant; see parseApiKeys in @mcpfs/core. */
+  /** Named keys with scopes, limits and tenant; see parseApiKeys in @cloud-mcpfs/core. */
   MCPFS_API_KEYS?: string;
   /** "1" allows running without keys, for local `wrangler dev` only. */
   MCPFS_INSECURE_NO_AUTH?: string;
@@ -47,7 +47,7 @@ export interface WorkerEnv {
   MAX_LOCK_TTL_MS?: string;
   GC_GRACE_MS?: string;
   MAX_INDEX_BYTES?: string;
-  // Every config variable is read by configFromEnv in @mcpfs/core (see MCPFS_ENV_VARS).
+  // Every config variable is read by configFromEnv in @cloud-mcpfs/core (see MCPFS_ENV_VARS).
 }
 
 /**

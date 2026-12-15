@@ -3,7 +3,7 @@
 ## Path & Navigation Model
 
 - All paths are canonical POSIX paths rooted at `/` (e.g., `/src/index.ts`).
-- `SessionNavigator` (`@mcpfs/core`) provides session-isolated `pwd`, `cd`, `pushd`, `popd`, and `dirs` so parallel agents never clobber each other's working directory.
+- `SessionNavigator` (`@cloud-mcpfs/core`) provides session-isolated `pwd`, `cd`, `pushd`, `popd`, and `dirs` so parallel agents never clobber each other's working directory.
 - Moving or renaming a directory (`fs_mv`) is an atomic SQLite metadata dentry swap (`O(1)` regardless of subtree size; zero R2 object copies).
 
 ## Surgical Editing Patterns

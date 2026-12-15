@@ -1,9 +1,9 @@
 {
-  "name": "@mcpfs/benchmarks",
+  "name": "@cloud-mcpfs/benchmarks",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@mcpfs/core": "workspace:*",
-    "@mcpfs/sdk": "workspace:*"
+    "@cloud-mcpfs/core": "workspace:*",
+    "@cloud-mcpfs/sdk": "workspace:*"
   }
 }
