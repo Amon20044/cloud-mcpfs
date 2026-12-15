@@ -36,7 +36,7 @@ import {
   type LayeredSearchResult,
   type SearchIndexAdapter,
 } from "./search.ts";
-import type { BlobStore, SqlAdapter } from "./storage.ts";
+import { batches, SQL_MAX_PARAMS, type BlobStore, type SqlAdapter } from "./storage.ts";
 
 /* ---------- Internal row shapes ---------- */
 
@@ -48,6 +48,13 @@ interface BranchRow {
   head_seq: number;
   created_at: number;
   created_by: string;
+}
+
+interface InodeMarkRow {
+  ino: number;
+  deleted: number;
+  storage: string;
+  content_hash: string | null;
 }
 
 interface InodeRow {
@@ -2293,6 +2300,66 @@ export class LinuxVfsEngine {
   }
 
   /**
+   * Content hashes of every regular file that is visible from a branch head, a named
+   * snapshot, or an active trash entry.
+   *
+   * Marks straight from `inode_revs` instead of walking the directory tree: for each
+   * slice of each branch chain it takes the newest revision of every inode, and the
+   * first slice that has a revision for an inode wins (the same overlay rule reads
+   * use). There is no depth limit, and no query per directory.
+   *
+   * An inode counts as live while its newest visible revision is not deleted. That is
+   * slightly conservative (an inode that lost its last name without being marked
+   * deleted stays live) and never drops a file that can still be read, including
+   * trashed files, whose inodes stay undeleted until the trash entry is purged.
+   */
+  private liveContentHashes(): Set<string> {
+    const sliceCache = new Map<string, InodeMarkRow[]>();
+    const latestInSlice = (s: BranchSlice): InodeMarkRow[] => {
+      const key = `${s.branchId}@${s.maxSeq}`;
+      let rows = sliceCache.get(key);
+      if (!rows) {
+        rows = this.sql.all<InodeMarkRow>(
+          `SELECT r.ino, r.deleted, r.storage, r.content_hash
+           FROM inode_revs r
+           JOIN (
+             SELECT ino, MAX(seq) AS max_seq
+             FROM inode_revs
+             WHERE branch_id = ? AND seq <= ?
+             GROUP BY ino
+           ) latest ON latest.ino = r.ino AND latest.max_seq = r.seq
+           WHERE r.branch_id = ?`,
+          s.branchId,
+          s.maxSeq,
+          s.branchId,
+        );
+        sliceCache.set(key, rows);
+      }
+      return rows;
+    };
+
+    const live = new Set<string>();
+    const markChain = (chain: BranchSlice[]) => {
+      const seen = new Set<number>();
+      for (const slice of chain) {
+        for (const row of latestInSlice(slice)) {
+          if (seen.has(row.ino)) continue;
+          seen.add(row.ino);
+          if (!row.deleted && row.storage === "cas" && row.content_hash) live.add(row.content_hash);
+        }
+      }
+    };
+
+    for (const b of this.sql.all<BranchRow>("SELECT * FROM branches")) {
+      markChain(this.branchChain(b));
+    }
+    for (const snap of this.sql.all<{ branch_id: number; seq: number }>("SELECT branch_id, seq FROM snapshots")) {
+      markChain(this.branchChain(this.getBranchById(snap.branch_id), snap.seq));
+    }
+    return live;
+  }
+
+  /**
    * Deferred mark-and-sweep garbage collector.
    * Marks all R2 CAS blobs reachable from every live branch head and every named snapshot,
    * and only sweeps unreferenced blobs older than `gracePeriodMs` (protecting in-flight uploads).
@@ -2303,49 +2370,13 @@ export class LinuxVfsEngine {
     const graceMs = opts?.gracePeriodMs ?? this.config.defaultGcGraceMs;
     const cutoff = this.now() - graceMs;
 
-    const liveContentHashes = new Set<string>();
-    const markChain = (chain: BranchSlice[]) => {
-      const m = this.snapshotTreeMap(chain);
-      for (const inode of m.values()) {
-        if (inode.storage === "cas" && inode.content_hash) {
-          liveContentHashes.add(inode.content_hash);
-        }
-      }
-    };
-
-    for (const b of this.sql.all<BranchRow>("SELECT * FROM branches")) {
-      markChain(this.branchChain(b));
-    }
-    for (const s of this.sql.all<{ branch_id: number; seq: number }>("SELECT branch_id, seq FROM snapshots")) {
-      markChain(this.branchChain(this.getBranchById(s.branch_id), s.seq));
-    }
-    // Keep CAS blobs alive for active (unrestored) trash entries so restoreTrash always succeeds
-    const activeTrash = this.sql.all<{ branch_id: number; child_ino: number }>(
-      "SELECT branch_id, child_ino FROM trash_entries WHERE restored_at IS NULL",
-    );
-    for (const t of activeTrash) {
-      const b = this.sql.first<BranchRow>("SELECT * FROM branches WHERE id = ?", t.branch_id);
-      if (!b) continue;
-      const chain = this.branchChain(b);
-      const node = this.readInodeAt(chain, t.child_ino);
-      if (!node) continue;
-      if (node.storage === "cas" && node.content_hash) liveContentHashes.add(node.content_hash);
-      if (isDir(node.mode)) {
-        const sub: { path: string; inode: InodeRow }[] = [];
-        this.walkAt(chain, "/", t.child_ino, sub, 64);
-        for (const item of sub) {
-          if (item.inode.storage === "cas" && item.inode.content_hash) {
-            liveContentHashes.add(item.inode.content_hash);
-          }
-        }
-      }
-    }
+    const liveContentHashes = this.liveContentHashes();
 
     const liveChunks = new Set<string>();
-    for (const ch of liveContentHashes) {
+    for (const batch of batches([...liveContentHashes], SQL_MAX_PARAMS)) {
       const rows = this.sql.all<{ chunk_hash: string }>(
-        "SELECT chunk_hash FROM file_manifests WHERE content_hash = ?",
-        ch,
+        `SELECT DISTINCT chunk_hash FROM file_manifests WHERE content_hash IN (${batch.map(() => "?").join(", ")})`,
+        ...batch,
       );
       for (const r of rows) liveChunks.add(r.chunk_hash);
     }

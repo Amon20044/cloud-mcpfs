@@ -1,0 +1,1 @@
+**Fixed:** `gc` no longer deletes the chunks of files nested more than 64 folders deep, including inside trashed folders, on forks and in snapshots. It now marks live content from `inode_revs` with one query per branch slice instead of walking the tree with a depth cap, which is also much faster on deep trees.
