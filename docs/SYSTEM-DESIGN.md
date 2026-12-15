@@ -117,3 +117,16 @@ Every operational parameter is configurable via `VfsOptions.config` (library) or
 | `hotCacheMaxBytes` | `HOT_CACHE_BYTES` | `8388608` | In-isolate LRU cache budget |
 | `maxSearchConcurrency` | `SEARCH_CONCURRENCY` | `8` | Parallel R2/file scan worker pool |
 | `memory.rootDir` | `MEMORY_ROOT_DIR` | `"/memory"` | Agent memory root directory |
+
+### API keys and tenants (Worker and `mcpfs serve`)
+
+Every route except `/health` needs a key, sent as `Authorization: Bearer <key>` or `x-api-key`. The key decides who the caller is; request headers can't widen it.
+
+| Env Var | Purpose |
+| --- | --- |
+| `MCPFS_API_KEYS` | Named keys. Compact: `ci:read+write:<secret>, viewer:read:<secret>`. JSON array form adds `allowedPrefixes`, `allowedBranches` and `tenant` (`"*"` lets the key pick a tenant with `x-mcpfs-tenant`). Set it with `wrangler secret put`. |
+| `MCPFS_API_KEY` | One key with every scope, named `default`. |
+| `MCPFS_INSECURE_NO_AUTH` | `1` runs without keys. For local `wrangler dev` only; the Worker answers `503` without keys otherwise, and `mcpfs serve` refuses to listen beyond loopback. |
+| `MCPFS_CORS_ORIGINS` | Comma-separated allowed origins; unset or `*` allows any origin. |
+
+The actor is named after the key (`x-mcpfs-agent` only adds a label, as `key/label`), so the audit log and file locks can't be spoofed. A key without `tenant` uses `DEFAULT_TENANT`. `?key=` is accepted only on WebSocket `/watch` upgrades, where browsers can't send headers.
