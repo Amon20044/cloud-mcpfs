@@ -82,7 +82,11 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
           maxSearchConcurrency: envNum(this.env.SEARCH_CONCURRENCY, 8),
           memory: this.env.MEMORY_ROOT_DIR ? { rootDir: this.env.MEMORY_ROOT_DIR } : undefined,
         },
-        onWatch: (ev) => this.broadcastWatch(ev),
+        onWatch: (ev) => {
+          this.broadcastWatch(ev);
+          // Search index updates after a rename, copy, fork or restore finish after the response.
+          if (this.vfs) this.ctx.waitUntil(this.vfs.flushSearchIndex());
+        },
       });
     }
     return this.vfs;

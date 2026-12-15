@@ -42,6 +42,18 @@ export interface SearchIndexAdapter {
   readonly name: string;
   upsert(doc: IndexedDocument): Promise<void>;
   remove(workspace: string, branch: string, path: string): Promise<void>;
+  /**
+   * Optional. Remove `path` and every document under it (a deleted or renamed directory).
+   * Without it, the engine removes `path` alone; searches still hide paths that no longer exist.
+   */
+  removeTree?(workspace: string, branch: string, path: string): Promise<void>;
+  /** Optional. Remove every document of a branch (a deleted branch). */
+  removeBranch?(workspace: string, branch: string): Promise<void>;
+  /**
+   * Optional. Replace `toBranch`'s documents with a copy of `fromBranch`'s (a fork).
+   * Without it, the engine indexes the new branch's files one by one.
+   */
+  copyBranch?(workspace: string, fromBranch: string, toBranch: string): Promise<void>;
   search(opts: {
     workspace: string;
     branch: string;
@@ -210,6 +222,19 @@ export function makeExcerpt(text: string, terms: string[], maxLen = 220): { snip
   return { snippet, line };
 }
 
+/** `path` and everything under it, for a `substr(path, 1, n) = prefix` match that needs no LIKE escaping. */
+function treePrefix(path: string): string {
+  const norm = normalizePath(path);
+  return norm === "/" ? "/" : `${norm}/`;
+}
+
+const REMOVE_TREE_SQL =
+  "DELETE FROM mcpfs_files WHERE workspace = ? AND branch = ? AND (path = ? OR substr(path, 1, ?) = ?)";
+const REMOVE_BRANCH_SQL = "DELETE FROM mcpfs_files WHERE workspace = ? AND branch = ?";
+const COPY_BRANCH_SQL = `INSERT INTO mcpfs_files (workspace, branch, path, title, content, content_hash, size, mtime_ms)
+  SELECT workspace, ?, path, title, content, content_hash, size, mtime_ms
+  FROM mcpfs_files WHERE workspace = ? AND branch = ?`;
+
 export class D1SearchIndexAdapter implements SearchIndexAdapter {
   readonly name = "cloudflare-d1-fts5";
   private readonly db: D1DatabaseLike;
@@ -239,6 +264,20 @@ export class D1SearchIndexAdapter implements SearchIndexAdapter {
       .prepare("DELETE FROM mcpfs_files WHERE workspace = ? AND branch = ? AND path = ?")
       .bind(workspace, branch, path)
       .run();
+  }
+
+  async removeTree(workspace: string, branch: string, path: string): Promise<void> {
+    const prefix = treePrefix(path);
+    await this.db.prepare(REMOVE_TREE_SQL).bind(workspace, branch, normalizePath(path), prefix.length, prefix).run();
+  }
+
+  async removeBranch(workspace: string, branch: string): Promise<void> {
+    await this.db.prepare(REMOVE_BRANCH_SQL).bind(workspace, branch).run();
+  }
+
+  async copyBranch(workspace: string, fromBranch: string, toBranch: string): Promise<void> {
+    await this.removeBranch(workspace, toBranch);
+    await this.db.prepare(COPY_BRANCH_SQL).bind(toBranch, workspace, fromBranch).run();
   }
 
   async search(opts: {
@@ -320,6 +359,22 @@ export class LocalSqliteFtsAdapter implements SearchIndexAdapter {
       branch,
       path,
     );
+  }
+
+  async removeTree(workspace: string, branch: string, path: string): Promise<void> {
+    const prefix = treePrefix(path);
+    this.sql.run(REMOVE_TREE_SQL, workspace, branch, normalizePath(path), prefix.length, prefix);
+  }
+
+  async removeBranch(workspace: string, branch: string): Promise<void> {
+    this.sql.run(REMOVE_BRANCH_SQL, workspace, branch);
+  }
+
+  async copyBranch(workspace: string, fromBranch: string, toBranch: string): Promise<void> {
+    this.sql.transaction(() => {
+      this.sql.run(REMOVE_BRANCH_SQL, workspace, toBranch);
+      this.sql.run(COPY_BRANCH_SQL, toBranch, workspace, fromBranch);
+    });
   }
 
   async search(opts: {

@@ -103,6 +103,15 @@ interface ManifestRow {
   length_bytes: number;
 }
 
+/** Bytes a write already has in hand, so the search index need not read them back. */
+interface IndexHint {
+  contentHash: string;
+  data: Uint8Array;
+  /** The inode as the write committed it, and the commit's seq: valid while the branch head is still there. */
+  inode?: InodeRow;
+  seq?: number;
+}
+
 interface BranchSlice {
   branchId: number;
   maxSeq: number;
@@ -316,6 +325,12 @@ export class LinuxVfsEngine {
   private readonly pendingChunkDeletes = new Map<string, Promise<void>>();
   /** What opening this workspace did to its schema (versions, migrations run, orphan rows dropped). */
   schemaMigration!: MigrationReport;
+  /**
+   * Search index updates run one at a time, in the order the changes were made. Each
+   * update reads the path as it stands when the update runs, so the index ends up
+   * matching the filesystem even when an earlier update finishes late.
+   */
+  private indexQueue: Promise<void> = Promise.resolve();
 
   constructor(opts: VfsOptions) {
     this.workspaceId = opts.workspaceId;
@@ -675,7 +690,9 @@ export class LinuxVfsEngine {
     path: string,
     actor: ActorContext,
     targetPath?: string,
+    indexHint?: IndexHint,
   ): void {
+    this.syncSearchIndex(branch, event, path, targetPath, indexHint);
     if (!this.onWatch) return;
     this.onWatch({
       seq,
@@ -687,6 +704,193 @@ export class LinuxVfsEngine {
       targetPath,
       agent: actor.agent,
     });
+  }
+
+  /* ==================== Search index sync ==================== */
+
+  /**
+   * Resolves once every search index update queued so far has run. Writes already wait
+   * for their own update; call this after other changes (rename, copy, fork, restore)
+   * before searching, or hand it to `waitUntil` in a Worker.
+   */
+  flushSearchIndex(): Promise<void> {
+    return this.indexQueue;
+  }
+
+  private queueIndex(work: (index: SearchIndexAdapter) => Promise<void>): Promise<void> {
+    const index = this.searchIndex;
+    if (!index) return this.indexQueue;
+    // The index is best effort: a failed update never fails or blocks the filesystem change.
+    this.indexQueue = this.indexQueue.then(() => work(index)).catch(() => {});
+    return this.indexQueue;
+  }
+
+  /** Bring the index in line with one filesystem change, given as its watch event. */
+  private syncSearchIndex(
+    branch: string,
+    event: WatchEvent["event"],
+    path: string,
+    targetPath?: string,
+    hint?: IndexHint,
+  ): void {
+    if (!this.searchIndex) return;
+    switch (event) {
+      case "CREATE":
+      case "MODIFY":
+        // A restored trash entry or a new directory can hold a whole tree.
+        void this.queueIndex((index) => this.indexTree(index, branch, path, hint));
+        return;
+      case "DELETE":
+        void this.queueIndex((index) => this.removeTree(index, branch, path));
+        return;
+      case "RENAME":
+        if (!targetPath) return;
+        void this.queueIndex(async (index) => {
+          await this.removeTree(index, branch, path);
+          await this.indexTree(index, branch, targetPath);
+        });
+        return;
+      case "FORK":
+        // targetPath is the branch the fork was taken from.
+        if (!targetPath) return;
+        void this.queueIndex((index) => this.indexFork(index, targetPath, branch));
+        return;
+      default:
+        // CHMOD and SNAPSHOT change no content. RESTORE is synced by restore() itself;
+        // MERGE applies its changes through writeFile, rm, mkdir and symlink.
+        return;
+    }
+  }
+
+  /** Index the file at `path`, or every file under it, as they stand now; drop what is gone. */
+  private async indexTree(index: SearchIndexAdapter, branchName: string, path: string, hint?: IndexHint): Promise<void> {
+    let inode: InodeRow;
+    let chain: BranchSlice[];
+    // Fast path for a write: if nothing has changed on the branch since it committed,
+    // the committed inode is what the path holds now, so skip resolving the path again.
+    if (hint?.inode && hint.seq && this.headSeqOf(branchName) === hint.seq) {
+      await this.indexInode(index, branchName, path, hint.inode, hint);
+      if (hint.inode.nlink > 1) await this.indexOtherLinks(index, branchName, path, hint.inode.ino);
+      return;
+    }
+    try {
+      chain = this.branchChain(this.getBranch(branchName));
+      inode = this.resolveAt(chain, path, { followLastSymlink: false, syscall: "index" }).inode;
+    } catch {
+      await this.removeTree(index, branchName, path);
+      return;
+    }
+    if (!isDir(inode.mode)) {
+      await this.indexInode(index, branchName, path, inode, hint);
+      if (isFile(inode.mode) && inode.nlink > 1) await this.indexOtherLinks(index, branchName, path, inode.ino);
+      return;
+    }
+    const visited: { path: string; inode: InodeRow }[] = [];
+    this.walkAt(chain, path, inode.ino, visited);
+    for (const entry of visited) {
+      if (!isDir(entry.inode.mode)) await this.indexInode(index, branchName, entry.path, entry.inode);
+    }
+  }
+
+  private headSeqOf(branchName: string): number | null {
+    return this.sql.first<{ head_seq: number }>("SELECT head_seq FROM branches WHERE name = ?", branchName)?.head_seq ?? null;
+  }
+
+  /** A write through one hard link changes the content every other link shows. */
+  private async indexOtherLinks(index: SearchIndexAdapter, branchName: string, path: string, ino: number): Promise<void> {
+    const tree = this.snapshotTreeMap(this.branchChain(this.getBranch(branchName)));
+    for (const [other, inode] of tree) {
+      if (other !== path && inode.ino === ino) await this.indexInode(index, branchName, other, inode);
+    }
+  }
+
+  private async indexInode(
+    index: SearchIndexAdapter,
+    branchName: string,
+    path: string,
+    inode: InodeRow,
+    hint?: IndexHint,
+  ): Promise<void> {
+    if (!isFile(inode.mode) || inode.size > this.config.maxIndexBytes) {
+      await index.remove(this.workspaceId, branchName, path);
+      return;
+    }
+    let data: Uint8Array;
+    try {
+      data =
+        hint && hint.contentHash === inode.content_hash && hint.data.byteLength === inode.size
+          ? hint.data
+          : await this.materializeInode(inode);
+    } catch {
+      // Unreadable content must not keep matching searches.
+      await index.remove(this.workspaceId, branchName, path);
+      return;
+    }
+    if (data.subarray(0, Math.min(data.byteLength, 4096)).includes(0)) {
+      await index.remove(this.workspaceId, branchName, path);
+      return;
+    }
+    const text = UTF8_DEC.decode(data);
+    await index.upsert({
+      workspace: this.workspaceId,
+      branch: branchName,
+      path,
+      title: text.match(/^#\s+(.+)$/m)?.[1]?.trim() ?? basename(path),
+      content: text,
+      contentHash: inode.content_hash ?? "",
+      size: data.byteLength,
+      mtimeMs: inode.mtime_ms,
+    });
+  }
+
+  private async removeTree(index: SearchIndexAdapter, branchName: string, path: string): Promise<void> {
+    if (index.removeTree) await index.removeTree(this.workspaceId, branchName, path);
+    else await index.remove(this.workspaceId, branchName, path);
+  }
+
+  /**
+   * A fork starts with its source's files. Copy the source's documents when the adapter can,
+   * then re-index the paths whose content differs from the source as it stands now (the
+   * source may have changed since the fork, and its later updates are queued behind this one).
+   */
+  private async indexFork(index: SearchIndexAdapter, fromBranch: string, toBranch: string): Promise<void> {
+    let forkTree: Map<string, InodeRow>;
+    try {
+      forkTree = this.snapshotTreeMap(this.branchChain(this.getBranch(toBranch)));
+    } catch {
+      return; // deleted again before the update ran; deleteBranch cleans up
+    }
+    if (!index.copyBranch) {
+      for (const [path, inode] of forkTree) {
+        if (!isDir(inode.mode)) await this.indexInode(index, toBranch, path, inode);
+      }
+      return;
+    }
+    await index.copyBranch(this.workspaceId, fromBranch, toBranch);
+    let sourceTree = new Map<string, InodeRow>();
+    try {
+      sourceTree = this.snapshotTreeMap(this.branchChain(this.getBranch(fromBranch)));
+    } catch {
+      // source deleted: every path is re-indexed below
+    }
+    await this.reindexChanged(index, toBranch, sourceTree, forkTree);
+  }
+
+  /** Re-index every path whose file differs between two trees of the same branch. */
+  private async reindexChanged(
+    index: SearchIndexAdapter,
+    branchName: string,
+    before: Map<string, InodeRow>,
+    after: Map<string, InodeRow>,
+  ): Promise<void> {
+    const sig = (r?: InodeRow) => (!r || isDir(r.mode) ? null : `${r.mode}:${r.content_hash}:${r.size}:${r.mtime_ms}`);
+    for (const path of new Set([...before.keys(), ...after.keys()])) {
+      const was = before.get(path);
+      const now = after.get(path);
+      if (sig(was) === sig(now)) continue;
+      if (now && !isDir(now.mode)) await this.indexInode(index, branchName, path, now);
+      else if (was && !isDir(was.mode)) await index.remove(this.workspaceId, branchName, path);
+    }
   }
 
   private checkWriteLock(branchId: number, path: string, actor: ActorContext): void {
@@ -914,9 +1118,6 @@ export class LinuxVfsEngine {
     });
 
     this.emitWatch(seq, branchName, "DELETE", norm, actor);
-    if (this.searchIndex) {
-      void this.searchIndex.remove(this.workspaceId, branchName, norm).catch(() => {});
-    }
   }
 
   unlink(rawPath: string, opts?: { branch?: string; actor?: ActorContext }): void {
@@ -958,9 +1159,6 @@ export class LinuxVfsEngine {
     });
 
     this.emitWatch(seq, branchName, "DELETE", norm, actor);
-    if (this.searchIndex) {
-      void this.searchIndex.remove(this.workspaceId, branchName, norm).catch(() => {});
-    }
   }
 
   rm(rawPath: string, opts?: { branch?: string; recursive?: boolean; force?: boolean; actor?: ActorContext }): void {
@@ -1403,6 +1601,7 @@ export class LinuxVfsEngine {
     let releaseClaims: () => void = () => {};
     let stat: Stat;
     let finalSeq = 0;
+    let committedRow: InodeRow | undefined;
     let isCreate = false;
     try {
       if (isInline) {
@@ -1540,7 +1739,8 @@ export class LinuxVfsEngine {
         }
         this.bumpHeadSeq(branch.id, seq);
         this.audit(actor, branchName, "write", norm, `${data.byteLength}B (${isInline ? "inline" : `${chunkRecords.length} chunks`})`);
-        const outStat = this.toStat({ ...nextRow, branch_id: branch.id, seq });
+        committedRow = { ...nextRow, branch_id: branch.id, seq };
+        const outStat = this.toStat(committedRow);
         this.saveIdempotency(opts?.idempotencyKey, "writeFile", branchName, norm, outStat);
         return outStat;
       });
@@ -1549,27 +1749,14 @@ export class LinuxVfsEngine {
       releaseClaims();
     }
 
-    this.emitWatch(finalSeq, branchName, isCreate ? "CREATE" : "MODIFY", norm, actor);
-    // Best-effort sync to optional D1/SQLite FTS5 search index for UTF-8 text files
-    if (this.searchIndex && data.byteLength <= this.config.maxIndexBytes) {
-      const probe = data.subarray(0, Math.min(data.byteLength, 4096));
-      if (!probe.includes(0)) {
-        const text = UTF8_DEC.decode(data);
-        const titleLine = text.match(/^#\s+(.+)$/m)?.[1]?.trim() ?? basename(norm);
-        await this.searchIndex
-          .upsert({
-            workspace: this.workspaceId,
-            branch: branchName,
-            path: norm,
-            title: titleLine,
-            content: text,
-            contentHash,
-            size: data.byteLength,
-            mtimeMs: stat.mtimeMs,
-          })
-          .catch(() => { /* index sync never blocks durable VFS commit */ });
-      }
-    }
+    this.emitWatch(finalSeq, branchName, isCreate ? "CREATE" : "MODIFY", norm, actor, undefined, {
+      contentHash,
+      data,
+      inode: committedRow,
+      seq: finalSeq,
+    });
+    // A write returns once the search index has it, so a search right after finds the new text.
+    await this.flushSearchIndex();
     return stat;
   }
 
@@ -1962,6 +2149,13 @@ export class LinuxVfsEngine {
     const actor = opts?.actor ?? DEFAULT_ACTOR;
     assertAccess(actor, "write", { branch: name, syscall: "deleteBranch" });
     if (name === this.config.defaultBranch) throw new PosixError("EINVAL", `cannot delete default branch '${name}'`, { syscall: "deleteBranch" });
+    // Without removeBranch the index can only drop the branch's documents path by path.
+    const filesBefore =
+      this.searchIndex && !this.searchIndex.removeBranch
+        ? this.snapshotTreeMap(this.branchChain(this.getBranch(name)))
+        : this.searchIndex
+          ? new Map<string, InodeRow>()
+          : null;
 
     this.sql.transaction(() => {
       const b = this.getBranch(name);
@@ -1983,6 +2177,17 @@ export class LinuxVfsEngine {
       this.sql.run("DELETE FROM branches WHERE id = ?", b.id);
       this.audit(actor, name, "delete_branch", "/");
     });
+    if (filesBefore) {
+      void this.queueIndex(async (index) => {
+        if (index.removeBranch) {
+          await index.removeBranch(this.workspaceId, name);
+          return;
+        }
+        for (const [path, inode] of filesBefore) {
+          if (!isDir(inode.mode)) await index.remove(this.workspaceId, name, path);
+        }
+      });
+    }
   }
 
   /** O(1) immutable named snapshot of a branch's current root state. */
@@ -2068,6 +2273,10 @@ export class LinuxVfsEngine {
 
     const branchName = this.getBranchById(snap.branch_id).name;
     assertAccess(actor, "write", { branch: branchName, syscall: "restore" });
+    // Restore rewinds many paths at once and its watch event names none, so diff the tree.
+    const treeBefore = this.searchIndex
+      ? this.snapshotTreeMap(this.branchChain(this.getBranchById(snap.branch_id)))
+      : null;
 
     let seq = 0;
     this.sql.transaction(() => {
@@ -2137,6 +2346,11 @@ export class LinuxVfsEngine {
     });
 
     this.emitWatch(seq || snap.seq, branchName, "RESTORE", "/", actor, snapshotName);
+    if (treeBefore) {
+      void this.queueIndex((index) =>
+        this.reindexChanged(index, branchName, treeBefore, this.snapshotTreeMap(this.branchChain(this.getBranch(branchName)))),
+      );
+    }
     return {
       name: snap.name,
       branch: branchName,
@@ -3725,9 +3939,6 @@ export class LinuxVfsEngine {
     });
 
     this.emitWatch(seq, branchName, "DELETE", norm, actor);
-    if (this.searchIndex) {
-      void this.searchIndex.remove(this.workspaceId, branchName, norm).catch(() => {});
-    }
     return entry;
   }
 
