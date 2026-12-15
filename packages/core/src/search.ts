@@ -1,5 +1,5 @@
 import { globToRegExp, normalizePath } from "./path.ts";
-import type { ActorContext, Dirent } from "./posix.ts";
+import { PosixError, type ActorContext, type Dirent } from "./posix.ts";
 import type { SqlAdapter } from "./storage.ts";
 import { clampLimit } from "./tool-args.ts";
 
@@ -463,6 +463,26 @@ function normalizeExtensions(exts?: string[]): string[] | null {
   return exts.map((e) => (e.startsWith(".") ? e.toLowerCase() : `.${e.toLowerCase()}`));
 }
 
+/**
+ * Where the tree walk starts. An actor jailed to `allowedPrefixes` may search a prefix that
+ * contains its jail (the default `/` included): the walk then covers only the parts of the
+ * jail inside that prefix, instead of failing on a directory the actor may not list.
+ */
+export function searchRoots(rootPrefix: string, actor?: ActorContext): { path: string; fromJail: boolean }[] {
+  const root = normalizePath(rootPrefix);
+  const jail = (actor?.allowedPrefixes ?? []).map((p) => normalizePath(p));
+  if (jail.length === 0 || jail.includes("/")) return [{ path: root, fromJail: false }];
+  const within = (path: string, prefix: string) => prefix === "/" || path === prefix || path.startsWith(`${prefix}/`);
+  // The search prefix sits inside the jail: walk it as asked.
+  if (jail.some((p) => within(root, p))) return [{ path: root, fromJail: false }];
+  const inside = [...new Set(jail.filter((p) => within(p, root)))].sort();
+  // Nothing of the jail is under the prefix: walk it anyway, so the caller gets EACCES.
+  if (inside.length === 0) return [{ path: root, fromJail: false }];
+  const roots: string[] = [];
+  for (const p of inside) if (!roots.some((r) => within(p, r))) roots.push(p);
+  return roots.map((path) => ({ path, fromJail: true }));
+}
+
 export async function executeLayeredSearch(
   fs: SearchableFs,
   query: string,
@@ -533,7 +553,15 @@ export async function executeLayeredSearch(
   const l1Task = (async () => {
     const t0 = performance.now();
     if (allowLayer("L1:tree")) layersRun.push("L1:tree");
-    const rawFiles = fs.find(rootPrefix, { branch, type: "file", pattern: opts.glob, actor: opts.actor });
+    const rawFiles: Dirent[] = [];
+    for (const root of searchRoots(rootPrefix, opts.actor)) {
+      try {
+        rawFiles.push(...fs.find(root.path, { branch, type: "file", pattern: opts.glob, actor: opts.actor }));
+      } catch (e) {
+        // A prefix the actor may read but nobody has created yet holds nothing to find.
+        if (!(root.fromJail && e instanceof PosixError && (e.code === "ENOENT" || e.code === "ENOTDIR"))) throw e;
+      }
+    }
     const allFiles = rawFiles.filter(matchesFilters);
     if (allowLayer("L1:tree")) {
       for (const f of allFiles) {
