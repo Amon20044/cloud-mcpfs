@@ -36,7 +36,7 @@ import {
   type LayeredSearchResult,
   type SearchIndexAdapter,
 } from "./search.ts";
-import { batches, SQL_MAX_PARAMS, type BlobStore, type SqlAdapter } from "./storage.ts";
+import { batches, encodeKeySegment, SQL_MAX_PARAMS, type BlobStore, type SqlAdapter } from "./storage.ts";
 
 /* ---------- Internal row shapes ---------- */
 
@@ -380,8 +380,22 @@ export class LinuxVfsEngine {
     return n;
   }
 
+  /** Key prefix of chunks this workspace owns (and may delete). */
+  private ownBlobPrefix(): string {
+    const prefix = this.config.blobKeyPrefix;
+    // "tenant" keeps the original key layout so existing buckets keep working.
+    if (this.config.blobScope === "tenant") return `${prefix}/${this.tenantId}/blobs/`;
+    return `${prefix}/${encodeKeySegment(this.tenantId)}/ws/${encodeKeySegment(this.workspaceId)}/blobs/`;
+  }
+
+  /** Key for a new chunk upload. Existing chunks keep the key recorded in `blobs.r2_key`. */
   private blobKey(hash: string): string {
-    return `${this.config.blobKeyPrefix}/${this.tenantId}/blobs/${hash}`;
+    return `${this.ownBlobPrefix()}${hash}`;
+  }
+
+  /** True when gc may delete this object: workspace-scoped and under this workspace's prefix. */
+  private ownsBlobKey(key: string): boolean {
+    return this.config.blobScope === "workspace" && key.startsWith(this.ownBlobPrefix());
   }
 
   private getBranch(name = this.config.defaultBranch): BranchRow {
@@ -1560,8 +1574,12 @@ export class LinuxVfsEngine {
       throw corrupt(`storage '${inode.storage}' holds no bytes for a ${inode.size}-byte file`);
     }
 
-    const manifest = this.sql.all<ManifestRow>(
-      "SELECT * FROM file_manifests WHERE content_hash = ? ORDER BY ord ASC",
+    // Chunks are read from the key recorded when they were stored: older data may live
+    // under a tenant-wide key, newer data under the workspace's own prefix.
+    const manifest = this.sql.all<ManifestRow & { r2_key: string | null }>(
+      `SELECT fm.*, b.r2_key FROM file_manifests fm
+       LEFT JOIN blobs b ON b.hash = fm.chunk_hash
+       WHERE fm.content_hash = ? ORDER BY fm.ord ASC`,
       inode.content_hash,
     );
     // The manifest must tile [0, size) exactly: contiguous, no gaps, no overlaps.
@@ -1581,7 +1599,8 @@ export class LinuxVfsEngine {
     const fetched = await Promise.all(
       overlapping.map(async (m) => {
         const cached = this.cache.get(m.chunk_hash);
-        const data = cached ?? (await this.blobs.get(this.blobKey(m.chunk_hash)));
+        if (!cached && !m.r2_key) throw corrupt(`chunk '${m.chunk_hash}' is not registered`);
+        const data = cached ?? (await this.blobs.get(m.r2_key!));
         if (!data) throw corrupt(`chunk '${m.chunk_hash}' is missing from blob storage`);
         if (data.byteLength !== m.length_bytes) {
           throw corrupt(`chunk '${m.chunk_hash}' has ${data.byteLength} bytes, expected ${m.length_bytes}`);
@@ -2459,6 +2478,7 @@ export class LinuxVfsEngine {
 
       const allBlobs = this.sql.all<BlobRow>("SELECT hash, size, r2_key, created_at FROM blobs");
       const doomed: BlobRow[] = [];
+      let releasedSharedBlobs = 0;
       let skippedGraceBlobs = 0;
       for (const b of allBlobs) {
         if (liveChunks.has(b.hash)) continue;
@@ -2467,9 +2487,12 @@ export class LinuxVfsEngine {
           skippedGraceBlobs++;
           continue;
         }
-        doomed.push(b);
+        this.sql.run("DELETE FROM blobs WHERE hash = ?", b.hash);
+        // A shared (tenant-wide) object may be used by other workspaces: unregister it
+        // here and leave the object alone. Only objects this workspace owns are deleted.
+        if (this.ownsBlobKey(b.r2_key)) doomed.push(b);
+        else releasedSharedBlobs++;
       }
-      for (const b of doomed) this.sql.run("DELETE FROM blobs WHERE hash = ?", b.hash);
 
       // Manifests of content nothing references any more.
       const manifestHashes = this.sql.all<{ content_hash: string }>("SELECT DISTINCT content_hash FROM file_manifests");
@@ -2478,7 +2501,7 @@ export class LinuxVfsEngine {
           this.sql.run("DELETE FROM file_manifests WHERE content_hash = ?", m.content_hash);
         }
       }
-      return { scanned: allBlobs.length, liveChunks: liveChunks.size, doomed, skippedGraceBlobs };
+      return { scanned: allBlobs.length, liveChunks: liveChunks.size, doomed, skippedGraceBlobs, releasedSharedBlobs };
     });
 
     // Register every delete before the first await, so a write that wants one of these
@@ -2533,6 +2556,7 @@ export class LinuxVfsEngine {
       deletedBlobs,
       reclaimedBytes,
       skippedGraceBlobs: plan.skippedGraceBlobs,
+      releasedSharedBlobs: plan.releasedSharedBlobs,
     };
   }
 

@@ -88,9 +88,9 @@ flowchart LR
   end
 
   subgraph CAS["Cloudflare R2 / S3 (Immutable Content-Addressable Blobs)"]
-    B1["tenants/{tenant}/blobs/{chunk_a}"]
-    B2["tenants/{tenant}/blobs/{chunk_b}"]
-    B3["tenants/{tenant}/blobs/{chunk_c}"]
+    B1["tenants/{tenant}/ws/{ws}/blobs/{chunk_a}"]
+    B2["tenants/{tenant}/ws/{ws}/blobs/{chunk_b}"]
+    B3["tenants/{tenant}/ws/{ws}/blobs/{chunk_c}"]
   end
 
   M1 --> B1

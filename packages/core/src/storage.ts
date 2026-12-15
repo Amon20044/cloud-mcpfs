@@ -440,3 +440,11 @@ export function batches<T>(items: readonly T[], size: number = SQL_MAX_PARAMS): 
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
 }
+
+/**
+ * Encodes an id (workspace, tenant) as one object-key segment: no "/" and no "." runs,
+ * so ids like "a/b" or ".." can never escape or alias another key prefix.
+ */
+export function encodeKeySegment(id: string): string {
+  return encodeURIComponent(id).replace(/\./g, "%2E");
+}

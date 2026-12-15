@@ -38,7 +38,7 @@ Object stores like S3 and R2 provide strong consistency, zero egress (on R2), an
                          ▼               ▼
     ┌─────────────────────────────────┐  ┌─────────────────────────────┐
     │ Durable Object (McpfsWorkspace) │  │    Cloudflare R2 / S3 CAS   │
-    │ ─────────────────────────────── │  │  tenants/{t}/blobs/{sha256} │
+    │ ─────────────────────────────── │  │ tenants/{t}/ws/{w}/blobs/…  │
     │ • Linux VFS (inodes, dentries)  │─▶│  • FastCDC chunks (32-256K) │
     │ • Overlay CoW branches & snaps  │  │  • Conditional onlyIfAbsent │
     │ • Inline files (<= 16 KiB)      │  │  • Edge-cached 1yr immutable│
@@ -61,7 +61,7 @@ Object stores like S3 and R2 provide strong consistency, zero egress (on R2), an
 
 1. **Hot Path (Durable Object SQLite):** One Durable Object per workspace serializes every metadata mutation cleanly inside a single SQLite engine — **zero distributed locks, zero split-brain**. Small source files, configs, and Markdown memory notes (`<= inlineThresholdBytes`, configurable, default 16 KiB) live directly inside SQLite, eliminating R2 round trips altogether.
 2. **Search Path (Cloudflare D1 FTS5 — optional plug-in):** Text files automatically sync to a D1 FTS5 table (`mcpfs_files_fts`), enabling ranked BM25 full-text queries across large repositories and agent memory tiers without downloading files from R2. If D1 is not attached, `LinuxVfsEngine` seamlessly falls back to parallel bounded-concurrency scanning.
-3. **Bulk Durable Path (Cloudflare R2 / S3 CAS):** Files above the inline threshold are split using **FastCDC** (Gear-hash content-defined chunking, configurable min/avg/max sizes, default 32/64/256 KiB). Every chunk is SHA-256 hashed and uploaded to `tenants/{tenantId}/blobs/{sha256}` using conditional writes (`onlyIf: { etagDoesNotMatch: "*" }`).
+3. **Bulk Durable Path (Cloudflare R2 / S3 CAS):** Files above the inline threshold are split using **FastCDC** (Gear-hash content-defined chunking, configurable min/avg/max sizes, default 32/64/256 KiB). Every chunk is SHA-256 hashed and uploaded to `tenants/{tenantId}/ws/{workspaceId}/blobs/{sha256}` (or `tenants/{tenantId}/blobs/{sha256}` with `BLOB_SCOPE=tenant`) using conditional writes (`onlyIf: { etagDoesNotMatch: "*" }`).
 
 ---
 
@@ -96,7 +96,7 @@ When an agent calls `fs_search(query, { cwd })` or `memory_recall(query)`, Cloud
 
 - **Blob-First Ordering (No 2PC):** Missing FastCDC chunks are uploaded to R2 *before* the single atomic SQLite metadata transaction commits. If the network drops mid-upload, zero dangling metadata exists; retries skip already-uploaded chunks via conditional `onlyIfAbsent` writes; orphaned blobs are swept by `gc({ gracePeriodMs })` once older than the grace window.
 - **Optimistic Concurrency & POSIX `flock`:** Every inode carries a monotonic `version`. Passing `expectedVersion` returns `EAGAIN` (HTTP `409`) on concurrent modification — guaranteeing zero lost updates across parallel agents. Advisory `flock("shared" | "exclusive")` with TTL leases supports multi-step critical sections.
-- **Tenant-Scoped Deduplication:** Blobs live under `{blobKeyPrefix}/{tenantId}/blobs/{sha256}` so deduplication never leaks cross-tenant content existence.
+- **Workspace-Scoped Chunks:** By default chunks live under `{blobKeyPrefix}/{tenantId}/ws/{workspaceId}/blobs/{sha256}`, so gc in one workspace can only delete chunks that workspace owns, and deduplication never leaks content existence across tenants or workspaces. `BLOB_SCOPE=tenant` keeps the older shared layout `{blobKeyPrefix}/{tenantId}/blobs/{sha256}` (dedup across a tenant's workspaces); in that mode gc unregisters garbage chunks but never deletes the shared objects. Reads always use the key recorded in the `blobs` table, so data written under either layout stays readable.
 - **Per-Agent RBAC & Audit:** Every operation validates `ActorContext` (`scopes`, `allowedPrefixes`, `allowedBranches`), raising POSIX `EACCES` on violation and logging every mutation to `audit_log`.
 
 ---
@@ -110,6 +110,7 @@ Every operational parameter is configurable via `VfsOptions.config` (library) or
 | `defaultBranch` | `DEFAULT_BRANCH` | `"main"` | Root branch name |
 | `tenantId` | `DEFAULT_TENANT` | `"default"` | Tenant dedup isolation scope |
 | `blobKeyPrefix` | `BLOB_KEY_PREFIX` | `"tenants"` | R2/S3 object key prefix |
+| `blobScope` | `BLOB_SCOPE` | `"workspace"` | `workspace`: chunks per workspace, gc deletes its own. `tenant`: chunks shared by a tenant's workspaces, gc never deletes objects |
 | `inlineThresholdBytes` | `INLINE_THRESHOLD_BYTES` | `16384` | Inline SQLite vs FastCDC R2 cutoff |
 | `cdcMinSize` / `cdcAvgSize` / `cdcMaxSize` | `CDC_MIN_BYTES` / `CDC_AVG_BYTES` / `CDC_MAX_BYTES` | `32K` / `64K` / `256K` | FastCDC chunk bounds |
 | `hotCacheMaxBytes` | `HOT_CACHE_BYTES` | `8388608` | In-isolate LRU cache budget |
