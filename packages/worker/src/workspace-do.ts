@@ -6,14 +6,14 @@ import {
   DurableObjectSqlAdapter,
   envNum,
   parseBlobScope,
-  handleMcpRequest,
+  handleMcpMessage,
+  jsonRpcParseError,
   LinuxVfsEngine,
   PosixError,
   R2BlobStore,
   type ActorContext,
   type D1DatabaseLike,
   type DoStorageLike,
-  type JsonRpcRequest,
   type MemoryTier,
   type R2BucketLike,
   type WatchEvent,
@@ -134,13 +134,16 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
         if (request.method !== "POST") {
           return jsonResp({ error: "POST JSON-RPC 2.0 required for /mcp" }, 405);
         }
-        const body = (await request.json()) as JsonRpcRequest | JsonRpcRequest[];
-        if (Array.isArray(body)) {
-          const results = await Promise.all(body.map((r) => handleMcpRequest(vfs, r, actor)));
-          return jsonResp(results, 200);
+        let body: unknown;
+        try {
+          body = await request.json();
+        } catch (err) {
+          return jsonResp(jsonRpcParseError(err instanceof Error ? err.message : undefined), 400);
         }
-        const res = await handleMcpRequest(vfs, body, actor);
-        return jsonResp(res, 200);
+        // Malformed messages get a JSON-RPC error; only notifications get 202 with no body.
+        const out = await handleMcpMessage(vfs, body, actor);
+        if (out === null) return new Response(null, { status: 202 });
+        return jsonResp(out, 200);
       }
 
       // 3. REST POSIX & Branching API

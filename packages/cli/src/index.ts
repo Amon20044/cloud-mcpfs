@@ -3,7 +3,14 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { McpfsClient } from "@mcpfs/sdk";
-import { ApiKeyAuthenticator, apiKeysFromEnv, checkServerAuth, createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
+import {
+  ApiKeyAuthenticator,
+  apiKeysFromEnv,
+  checkServerAuth,
+  createSelfHostedMcpfs,
+  jsonRpcParseError,
+  loadDotEnv,
+} from "@mcpfs/sdk/node";
 
 function usage(): void {
   console.log(`Cloud MCPFS CLI — Self-Hosted Linux VFS & AI Agent Drive (SQLite + R2/S3)
@@ -61,16 +68,22 @@ async function main(): Promise<void> {
     for await (const line of rl) {
       const trimmed = line.trim();
       if (!trimmed) continue;
+      let body: unknown;
       try {
-        const req = JSON.parse(trimmed);
-        const res = await drive.handleMcp(req, actor);
-        // JSON-RPC notifications (no id) do not emit a response
-        if (req.id !== undefined && req.id !== null) {
-          process.stdout.write(`${JSON.stringify(res)}\n`);
-        }
+        body = JSON.parse(trimmed);
       } catch (err) {
+        process.stdout.write(`${JSON.stringify(jsonRpcParseError(err instanceof Error ? err.message : undefined))}\n`);
+        continue;
+      }
+      try {
+        // Notifications (no id) get no response; malformed messages get a JSON-RPC error.
+        const res = await drive.handleMcpMessage(body, actor);
+        if (res !== null) process.stdout.write(`${JSON.stringify(res)}\n`);
+      } catch (err) {
+        // handleMcpMessage answers bad input itself; this is a bug, so say so and keep serving.
+        process.stderr.write(`mcpfs stdio: internal error: ${err instanceof Error ? err.stack : String(err)}\n`);
         process.stdout.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: err instanceof Error ? err.message : "Parse error" } })}\n`,
+          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } })}\n`,
         );
       }
     }
@@ -90,7 +103,12 @@ async function main(): Promise<void> {
     if (warning) console.error(`warning: ${warning}`);
     const drive = createSelfHostedMcpfs();
 
-    const server = createServer(async (req, res) => {
+    const sendJson = (res: import("node:http").ServerResponse, status: number, body: unknown) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+
+    const handle = async (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
       const url = new URL(req.url ?? "/", `http://${host}:${port}`);
       const label = req.headers["x-mcpfs-agent"];
       const agentLabel = Array.isArray(label) ? label[0] : label;
@@ -112,16 +130,34 @@ async function main(): Promise<void> {
       if (url.pathname === "/mcp" && req.method === "POST") {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        const out = Array.isArray(body)
-          ? await Promise.all(body.map((r) => drive.handleMcp(r, actor)))
-          : await drive.handleMcp(body, actor);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(out));
+        let body: unknown;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch (err) {
+          sendJson(res, 400, jsonRpcParseError(err instanceof Error ? err.message : undefined));
+          return;
+        }
+        const out = await drive.handleMcpMessage(body, actor);
+        if (out === null) {
+          // Only notifications: nothing to answer (MCP Streamable HTTP uses 202 Accepted).
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        sendJson(res, 200, out);
         return;
       }
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "Not found. Use GET /health or POST /mcp" }));
+    };
+
+    const server = createServer((req, res) => {
+      // One bad request must never stop the server: every failure becomes a response.
+      handle(req, res).catch((err) => {
+        console.error(`mcpfs serve: internal error: ${err instanceof Error ? err.stack : String(err)}`);
+        if (!res.headersSent) sendJson(res, 500, { error: "Internal error" });
+        else res.destroy();
+      });
     });
 
     server.listen(port, host, () => {
