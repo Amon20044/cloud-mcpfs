@@ -1,6 +1,6 @@
 import { globToRegExp, normalizePath } from "./path.ts";
 import { PosixError, type ActorContext, type Dirent } from "./posix.ts";
-import type { SqlAdapter } from "./storage.ts";
+import type { SqlAdapter, SqlParam } from "./storage.ts";
 import { clampLimit } from "./tool-args.ts";
 
 /**
@@ -131,14 +131,18 @@ export interface LayeredSearchOptions {
 
 /* ==================== 1. Cloudflare D1 FTS5 Search Index Adapter ==================== */
 
+export interface D1PreparedStatementLike {
+  all<T = Record<string, unknown>>(): Promise<{ results?: T[] }>;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  run(): Promise<unknown>;
+}
+
 export interface D1DatabaseLike {
   prepare(sql: string): {
-    bind(...args: unknown[]): {
-      all<T = Record<string, unknown>>(): Promise<{ results?: T[] }>;
-      first<T = Record<string, unknown>>(): Promise<T | null>;
-      run(): Promise<unknown>;
-    };
+    bind(...args: unknown[]): D1PreparedStatementLike;
   };
+  /** D1 runs a batch as one transaction. Optional so simple fakes still fit. */
+  batch?(statements: D1PreparedStatementLike[]): Promise<unknown[]>;
 }
 
 export const MCPFS_D1_INDEX_SQL = `
@@ -256,56 +260,90 @@ function treePrefix(path: string): string {
   return norm === "/" ? "/" : `${norm}/`;
 }
 
+/* The SQL every FTS5 index runs, written once. The two adapters below differ only in how a
+ * statement is executed: D1 is asynchronous and remote, local SQLite is synchronous. */
+
+const UPSERT_SQL = `INSERT INTO mcpfs_files (workspace, branch, path, title, content, content_hash, size, mtime_ms)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(workspace, branch, path) DO UPDATE SET
+    title = excluded.title,
+    content = excluded.content,
+    content_hash = excluded.content_hash,
+    size = excluded.size,
+    mtime_ms = excluded.mtime_ms`;
+const REMOVE_SQL = "DELETE FROM mcpfs_files WHERE workspace = ? AND branch = ? AND path = ?";
 const REMOVE_TREE_SQL =
   "DELETE FROM mcpfs_files WHERE workspace = ? AND branch = ? AND (path = ? OR substr(path, 1, ?) = ?)";
 const REMOVE_BRANCH_SQL = "DELETE FROM mcpfs_files WHERE workspace = ? AND branch = ?";
 const COPY_BRANCH_SQL = `INSERT INTO mcpfs_files (workspace, branch, path, title, content, content_hash, size, mtime_ms)
   SELECT workspace, ?, path, title, content, content_hash, size, mtime_ms
   FROM mcpfs_files WHERE workspace = ? AND branch = ?`;
+// The path scope is a directory: "/notes" covers "/notes" and "/notes/a", not "/notes-old/a".
+// substr() rather than LIKE, so "_" and "%" in a path are plain characters.
+const SEARCH_SQL = `SELECT f.path, f.title, f.content, f.content_hash, f.mtime_ms,
+         bm25(mcpfs_files_fts, 3.0, 2.0, 1.0) AS rank
+  FROM mcpfs_files_fts
+  JOIN mcpfs_files f ON f.rowid_id = mcpfs_files_fts.rowid
+  WHERE mcpfs_files_fts MATCH ?
+    AND f.workspace = ?
+    AND f.branch = ?
+    AND (? = '/' OR f.path = ? OR substr(f.path, 1, ?) = ?)
+  ORDER BY rank ASC
+  LIMIT ?`;
 
-export class D1SearchIndexAdapter implements SearchIndexAdapter {
-  readonly name = "cloudflare-d1-fts5";
-  private readonly db: D1DatabaseLike;
+interface SearchRow {
+  path: string;
+  title: string;
+  content: string;
+  content_hash: string;
+  mtime_ms: number;
+  rank: number;
+}
 
-  constructor(db: D1DatabaseLike) {
-    this.db = db;
-  }
+/** How one backend runs a statement. */
+interface IndexDriver {
+  run(sql: string, args: SqlParam[]): Promise<void>;
+  all<T>(sql: string, args: SqlParam[]): Promise<T[]>;
+  /** Run the statements as one unit, so a failure part way leaves the index as it was. */
+  atomic(steps: { sql: string; args: SqlParam[] }[]): Promise<void>;
+}
+
+/** One SearchIndexAdapter over any FTS5 database that has `MCPFS_D1_INDEX_SQL` applied. */
+abstract class Fts5SearchIndex implements SearchIndexAdapter {
+  abstract readonly name: string;
+  protected abstract readonly driver: IndexDriver;
 
   async upsert(doc: IndexedDocument): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO mcpfs_files (workspace, branch, path, title, content, content_hash, size, mtime_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(workspace, branch, path) DO UPDATE SET
-           title = excluded.title,
-           content = excluded.content,
-           content_hash = excluded.content_hash,
-           size = excluded.size,
-           mtime_ms = excluded.mtime_ms`,
-      )
-      .bind(doc.workspace, doc.branch, doc.path, doc.title, doc.content, doc.contentHash, doc.size, doc.mtimeMs)
-      .run();
+    await this.driver.run(UPSERT_SQL, [
+      doc.workspace,
+      doc.branch,
+      doc.path,
+      doc.title,
+      doc.content,
+      doc.contentHash,
+      doc.size,
+      doc.mtimeMs,
+    ]);
   }
 
   async remove(workspace: string, branch: string, path: string): Promise<void> {
-    await this.db
-      .prepare("DELETE FROM mcpfs_files WHERE workspace = ? AND branch = ? AND path = ?")
-      .bind(workspace, branch, path)
-      .run();
+    await this.driver.run(REMOVE_SQL, [workspace, branch, path]);
   }
 
   async removeTree(workspace: string, branch: string, path: string): Promise<void> {
     const prefix = treePrefix(path);
-    await this.db.prepare(REMOVE_TREE_SQL).bind(workspace, branch, normalizePath(path), prefix.length, prefix).run();
+    await this.driver.run(REMOVE_TREE_SQL, [workspace, branch, normalizePath(path), prefix.length, prefix]);
   }
 
   async removeBranch(workspace: string, branch: string): Promise<void> {
-    await this.db.prepare(REMOVE_BRANCH_SQL).bind(workspace, branch).run();
+    await this.driver.run(REMOVE_BRANCH_SQL, [workspace, branch]);
   }
 
   async copyBranch(workspace: string, fromBranch: string, toBranch: string): Promise<void> {
-    await this.removeBranch(workspace, toBranch);
-    await this.db.prepare(COPY_BRANCH_SQL).bind(toBranch, workspace, fromBranch).run();
+    await this.driver.atomic([
+      { sql: REMOVE_BRANCH_SQL, args: [workspace, toBranch] },
+      { sql: COPY_BRANCH_SQL, args: [toBranch, workspace, fromBranch] },
+    ]);
   }
 
   async search(opts: {
@@ -318,26 +356,20 @@ export class D1SearchIndexAdapter implements SearchIndexAdapter {
     const ftsQ = buildFtsMatch(opts.query);
     if (!ftsQ) return [];
     const limit = clampLimit(opts.limit, 20, 100);
-    const prefix = opts.pathPrefix && opts.pathPrefix !== "/" ? `${normalizePath(opts.pathPrefix)}%` : "%";
+    const scope = normalizePath(opts.pathPrefix || "/");
+    const prefix = treePrefix(scope);
     const terms = extractSearchTerms(opts.query);
-
-    const res = await this.db
-      .prepare(
-        `SELECT f.path, f.title, f.content, f.content_hash, f.mtime_ms,
-                bm25(mcpfs_files_fts, 3.0, 2.0, 1.0) AS rank
-         FROM mcpfs_files_fts
-         JOIN mcpfs_files f ON f.rowid_id = mcpfs_files_fts.rowid
-         WHERE mcpfs_files_fts MATCH ?
-           AND f.workspace = ?
-           AND f.branch = ?
-           AND f.path LIKE ?
-         ORDER BY rank ASC
-         LIMIT ?`,
-      )
-      .bind(ftsQ, opts.workspace, opts.branch, prefix, limit)
-      .all<{ path: string; title: string; content: string; content_hash: string; mtime_ms: number; rank: number }>();
-
-    return (res.results ?? []).map((r) => ({
+    const rows = await this.driver.all<SearchRow>(SEARCH_SQL, [
+      ftsQ,
+      opts.workspace,
+      opts.branch,
+      scope,
+      scope,
+      prefix.length,
+      prefix,
+      limit,
+    ]);
+    return rows.map((r) => ({
       path: r.path,
       title: r.title,
       score: Math.max(1, Math.min(30, -r.rank * 2.5)),
@@ -348,109 +380,54 @@ export class D1SearchIndexAdapter implements SearchIndexAdapter {
   }
 }
 
+export class D1SearchIndexAdapter extends Fts5SearchIndex {
+  readonly name = "cloudflare-d1-fts5";
+  protected readonly driver: IndexDriver;
+
+  constructor(db: D1DatabaseLike) {
+    super();
+    this.driver = {
+      async run(sql, args) {
+        await db.prepare(sql).bind(...args).run();
+      },
+      async all<T>(sql: string, args: SqlParam[]) {
+        return (await db.prepare(sql).bind(...args).all<T>()).results ?? [];
+      },
+      async atomic(steps) {
+        const statements = steps.map((s) => db.prepare(s.sql).bind(...s.args));
+        // D1 runs a batch as one transaction. A binding without batch() runs them in order.
+        if (db.batch) {
+          await db.batch(statements);
+          return;
+        }
+        for (const st of statements) await st.run();
+      },
+    };
+  }
+}
+
 /* ==================== 2. Local SQLite FTS5 Adapter (Node.js / CI / Self-Hosted) ==================== */
 
-export class LocalSqliteFtsAdapter implements SearchIndexAdapter {
+export class LocalSqliteFtsAdapter extends Fts5SearchIndex {
   readonly name = "sqlite-fts5";
-  private readonly sql: SqlAdapter;
+  protected readonly driver: IndexDriver;
 
   constructor(sql: SqlAdapter) {
-    this.sql = sql;
-    this.sql.exec(MCPFS_D1_INDEX_SQL);
-  }
-
-  async upsert(doc: IndexedDocument): Promise<void> {
-    this.sql.run(
-      `INSERT INTO mcpfs_files (workspace, branch, path, title, content, content_hash, size, mtime_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(workspace, branch, path) DO UPDATE SET
-         title = excluded.title,
-         content = excluded.content,
-         content_hash = excluded.content_hash,
-         size = excluded.size,
-         mtime_ms = excluded.mtime_ms`,
-      doc.workspace,
-      doc.branch,
-      doc.path,
-      doc.title,
-      doc.content,
-      doc.contentHash,
-      doc.size,
-      doc.mtimeMs,
-    );
-  }
-
-  async remove(workspace: string, branch: string, path: string): Promise<void> {
-    this.sql.run(
-      "DELETE FROM mcpfs_files WHERE workspace = ? AND branch = ? AND path = ?",
-      workspace,
-      branch,
-      path,
-    );
-  }
-
-  async removeTree(workspace: string, branch: string, path: string): Promise<void> {
-    const prefix = treePrefix(path);
-    this.sql.run(REMOVE_TREE_SQL, workspace, branch, normalizePath(path), prefix.length, prefix);
-  }
-
-  async removeBranch(workspace: string, branch: string): Promise<void> {
-    this.sql.run(REMOVE_BRANCH_SQL, workspace, branch);
-  }
-
-  async copyBranch(workspace: string, fromBranch: string, toBranch: string): Promise<void> {
-    this.sql.transaction(() => {
-      this.sql.run(REMOVE_BRANCH_SQL, workspace, toBranch);
-      this.sql.run(COPY_BRANCH_SQL, toBranch, workspace, fromBranch);
-    });
-  }
-
-  async search(opts: {
-    workspace: string;
-    branch: string;
-    query: string;
-    pathPrefix?: string;
-    limit?: number;
-  }): Promise<IndexHit[]> {
-    const ftsQ = buildFtsMatch(opts.query);
-    if (!ftsQ) return [];
-    const limit = clampLimit(opts.limit, 20, 100);
-    const prefix = opts.pathPrefix && opts.pathPrefix !== "/" ? `${normalizePath(opts.pathPrefix)}%` : "%";
-    const terms = extractSearchTerms(opts.query);
-
-    const rows = this.sql.all<{
-      path: string;
-      title: string;
-      content: string;
-      content_hash: string;
-      mtime_ms: number;
-      rank: number;
-    }>(
-      `SELECT f.path, f.title, f.content, f.content_hash, f.mtime_ms,
-              bm25(mcpfs_files_fts, 3.0, 2.0, 1.0) AS rank
-       FROM mcpfs_files_fts
-       JOIN mcpfs_files f ON f.rowid_id = mcpfs_files_fts.rowid
-       WHERE mcpfs_files_fts MATCH ?
-         AND f.workspace = ?
-         AND f.branch = ?
-         AND f.path LIKE ?
-       ORDER BY rank ASC
-       LIMIT ?`,
-      ftsQ,
-      opts.workspace,
-      opts.branch,
-      prefix,
-      limit,
-    );
-
-    return rows.map((r) => ({
-      path: r.path,
-      title: r.title,
-      score: Math.max(1, Math.min(30, -r.rank * 2.5)),
-      snippet: makeExcerpt(r.content, terms).snippet,
-      contentHash: r.content_hash,
-      mtimeMs: r.mtime_ms,
-    }));
+    super();
+    sql.exec(MCPFS_D1_INDEX_SQL);
+    this.driver = {
+      async run(query, args) {
+        sql.run(query, ...args);
+      },
+      async all<T>(query: string, args: SqlParam[]) {
+        return sql.all<T>(query, ...args);
+      },
+      async atomic(steps) {
+        sql.transaction(() => {
+          for (const s of steps) sql.run(s.sql, ...s.args);
+        });
+      },
+    };
   }
 }
 
