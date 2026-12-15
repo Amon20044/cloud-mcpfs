@@ -51,12 +51,38 @@ jobs:
       - run: python3 -m py_compile packages/fuse/mcpfs_fuse.py
       - run: pnpm bench:local
 
+  stress:
+    name: stress (random seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # New seeds on every run, so each PR explores fresh random operation sequences.
+      # Open known issues (stress/known-issues.json) are stepped around; any other
+      # failure is a bug, and its shrunk trace is in the stress-pr artifact.
+      - name: Random operation sequences against a reference model
+        run: pnpm stress --seeds 10 --start-seed "$(( GITHUB_RUN_ID % 1000000 * 10 ))" --ops 400 --mcp-calls 150 --time-budget 300
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-pr-${{ github.run_id }}
+          path: stress/out
+          retention-days: 14
+
   ci:
     name: ci
     if: always()
-    needs: [test, extras]
+    needs: [test, extras, stress]
     runs-on: ubuntu-latest
     steps:
       - name: All required jobs passed
         run: |
-          [ "${{ needs.test.result }}" = "success" ] && [ "${{ needs.extras.result }}" = "success" ]
+          [ "${{ needs.test.result }}" = "success" ] && [ "${{ needs.extras.result }}" = "success" ] && [ "${{ needs.stress.result }}" = "success" ]

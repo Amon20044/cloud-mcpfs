@@ -1,0 +1,1 @@
+**Added:** Randomized stress tests (`pnpm stress`, `pnpm stress:hunt`): random filesystem, branch and MCP operation sequences checked against a reference model, with shrunk replayable traces. Runs on every PR as part of `ci` and nightly as a longer soak plus a per-issue hunt.
