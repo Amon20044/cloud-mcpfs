@@ -130,6 +130,12 @@ class IdempotentReplay extends Error {
   }
 }
 
+function assertXattrName(name: unknown, path: string, syscall: string): void {
+  if (typeof name !== "string" || !name || name.length > 128) {
+    throw new PosixError("EINVAL", "extended attribute name must be 1..128 characters", { path, syscall });
+  }
+}
+
 /** Strings longer than this are fingerprinted by their hash, not written into the request JSON. */
 const REQUEST_INLINE_MAX = 1024;
 
@@ -282,6 +288,22 @@ export interface WriteOptions {
   /** Optional deduplication key: retrying a mutation with the same key returns the cached result without re-applying. */
   idempotencyKey?: string;
   actor?: ActorContext;
+}
+
+/** An extended attribute that a write sets in the same transaction as the file's bytes. */
+export interface XattrWrite {
+  /** The file or directory to tag. Leave out to tag the file being written. */
+  path?: string;
+  name: string;
+  value: string;
+}
+
+export interface WriteFileOptions extends WriteOptions {
+  /**
+   * Extended attributes committed atomically with the write: either the bytes and every
+   * attribute land, or nothing does. A `path` that does not exist fails the whole write.
+   */
+  xattrs?: XattrWrite[];
 }
 
 export interface ReadOptions {
@@ -1724,25 +1746,49 @@ export class LinuxVfsEngine {
     return result;
   }
 
-  async writeFile(rawPath: string, content: Uint8Array | string, opts?: WriteOptions): Promise<Stat> {
+  async writeFile(rawPath: string, content: Uint8Array | string, opts?: WriteFileOptions): Promise<Stat> {
     const branch = opts?.branch ?? this.config.defaultBranch;
     const norm = normalizePath(rawPath);
     const data = typeof content === "string" ? UTF8_ENC.encode(content) : content;
+    const xattrs = this.checkXattrWrites(norm, opts?.xattrs, "write");
+    const request: unknown[] = [data, opts?.expectedVersion];
+    if (xattrs.length) request.push(xattrs.map((x) => [x.path, x.name, x.value]));
     return this.once(
       opts,
-      { name: "writeFile", branch, path: norm, request: [data, opts?.expectedVersion] },
+      {
+        name: "writeFile",
+        branch,
+        path: norm,
+        access: [norm, ...xattrs.map((x) => x.path)],
+        request,
+      },
       (claim) => this.commitWrite(norm, data, opts, claim),
       (stat) => stat,
     );
   }
 
+  /** Check extended attribute names and give every entry an absolute path. */
+  private checkXattrWrites(target: string, entries: XattrWrite[] | undefined, syscall: string): Required<XattrWrite>[] {
+    if (!entries?.length) return [];
+    return entries.map((x) => {
+      const path = x.path === undefined ? target : normalizePath(x.path);
+      assertXattrName(x.name, path, syscall);
+      if (typeof x.value !== "string") {
+        throw new PosixError("EINVAL", "extended attribute value must be a string", { path, syscall });
+      }
+      return { path, name: x.name, value: x.value };
+    });
+  }
+
   /** The write itself. `claim`, when given, is recorded in the same transaction as the commit. */
-  private async commitWrite(rawPath: string, data: Uint8Array, opts: WriteOptions | undefined, claim?: IdempotencyClaim): Promise<Stat> {
+  private async commitWrite(rawPath: string, data: Uint8Array, opts: WriteFileOptions | undefined, claim?: IdempotencyClaim): Promise<Stat> {
     const branchName = opts?.branch ?? this.config.defaultBranch;
     const actor = opts?.actor ?? DEFAULT_ACTOR;
     const norm = normalizePath(rawPath);
     assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "write" });
     if (norm === "/") throw new PosixError("EISDIR", "cannot write to root directory", { path: "/", syscall: "write" });
+    const xattrs = this.checkXattrWrites(norm, opts?.xattrs, "write");
+    for (const x of xattrs) assertAccess(actor, "write", { path: x.path, branch: branchName, syscall: "setxattr" });
 
     const isInline = data.byteLength <= this.inlineThreshold;
 
@@ -1892,8 +1938,27 @@ export class LinuxVfsEngine {
         this.bumpHeadSeq(branch.id, seq);
         this.audit(actor, branchName, "write", norm, `${data.byteLength}B (${isInline ? "inline" : `${chunkRecords.length} chunks`})`);
         committedRow = { ...nextRow, branch_id: branch.id, seq };
+        let lastSeq = seq;
+        if (xattrs.length) {
+          // Resolve against the chain as it is now, so a path the write just created is found.
+          const after = this.branchChain(this.getBranchById(branch.id));
+          for (const x of xattrs) {
+            const ino = x.path === norm ? targetIno : this.resolveAt(after, x.path, { followLastSymlink: true, syscall: "setxattr" }).ino;
+            lastSeq = this.nextSeq();
+            this.sql.run(
+              "INSERT INTO xattrs (branch_id, ino, name, seq, value, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+              branch.id,
+              ino,
+              x.name,
+              lastSeq,
+              x.value,
+            );
+            this.audit(actor, branchName, "setxattr", x.path, x.name);
+          }
+          this.bumpHeadSeq(branch.id, lastSeq);
+        }
         const outStat = this.toStat(committedRow);
-        if (claim) this.recordIdempotency(claim, claim.shape(outStat), seq);
+        if (claim) this.recordIdempotency(claim, claim.shape(outStat), lastSeq);
         return outStat;
       });
 
@@ -2054,7 +2119,7 @@ export class LinuxVfsEngine {
           return await this.commitWrite(
             norm,
             bytes,
-            { ...opts, branch: branchName, actor, expectedVersion: current.version, idempotencyKey: undefined },
+            { ...opts, branch: branchName, actor, expectedVersion: current.version, idempotencyKey: undefined, xattrs: undefined },
             claim,
           );
         } catch (e) {
@@ -4035,7 +4100,7 @@ export class LinuxVfsEngine {
         return this.commitWrite(
           norm,
           UTF8_ENC.encode(p.previewContent),
-          { ...opts, branch, expectedVersion: opts?.expectedVersion ?? st.version, idempotencyKey: undefined },
+          { ...opts, branch, expectedVersion: opts?.expectedVersion ?? st.version, idempotencyKey: undefined, xattrs: undefined },
           claim,
         );
       },
@@ -4314,12 +4379,7 @@ export class LinuxVfsEngine {
     const actor = opts?.actor ?? DEFAULT_ACTOR;
     const norm = normalizePath(rawPath);
     assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "setxattr" });
-    if (!name || name.length > 128) {
-      throw new PosixError("EINVAL", "extended attribute name must be 1..128 characters", {
-        path: norm,
-        syscall: "setxattr",
-      });
-    }
+    assertXattrName(name, norm, "setxattr");
 
     this.sql.transaction(() => {
       const branch = this.getBranch(branchName);

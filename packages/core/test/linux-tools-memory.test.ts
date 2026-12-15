@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AgentMemory,
   LinuxVfsEngine,
@@ -112,7 +112,16 @@ describe("Complete Linux power tools, zero-hardcoding config, 4-layer parallel s
     expect(vfs.du("/").length).toBeGreaterThan(0);
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("runs 4-layer parallel search (L0:cwd + L1:tree + L2:FTS5 + L3:deep) and AgentMemory lifecycle", async () => {
+    // Notes carry an updated_at time, and search matches a term like "93" anywhere in a file,
+    // so a run whose clock read ...:44.931Z found "93% upload bandwidth" on trunk. Pin the
+    // clock to a time that holds none of the query's terms.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-02T03:04:05.000Z"));
     const { vfs } = makeFullVfs();
     const mem = new AgentMemory(vfs);
     expect(mem.layout.rootDir).toBe("/brain");

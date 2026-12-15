@@ -27,7 +27,7 @@ export class RemoteAgentMemory {
 
   recall(
     query: string,
-    opts?: { tier?: MemoryTier; limit?: number; branch?: string },
+    opts?: { tier?: MemoryTier; limit?: number; branch?: string; includeSuperseded?: boolean },
   ): Promise<LayeredSearchResult> {
     return this.client.mcpCall("memory_recall", { query, ...opts });
   }

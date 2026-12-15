@@ -1,8 +1,18 @@
 import { DEFAULT_MEMORY_LAYOUT, type MemoryLayoutConfig } from "./config.ts";
-import { joinPath } from "./path.ts";
-import type { ActorContext, MergeResult, SnapshotInfo } from "./posix.ts";
+import { joinPath, normalizePath } from "./path.ts";
+import { PosixError, type ActorContext, type MergeResult, type SnapshotInfo } from "./posix.ts";
 import type { LayeredSearchResult } from "./search.ts";
-import type { LinuxVfsEngine } from "./vfs.ts";
+import type { LinuxVfsEngine, XattrWrite } from "./vfs.ts";
+
+/** Extended attribute on a memory that a newer one replaced: the newer memory's path. */
+export const SUPERSEDED_BY_XATTR = "memory.superseded_by";
+/** Extended attribute on a replacement memory: the path of the memory it replaced. */
+export const SUPERSEDES_XATTR = "memory.supersedes";
+
+/** How many `-N` suffixes remember tries before giving up on a slug. */
+const MAX_SLOTS = 1000;
+/** How many times remember retries one slot that other writers keep changing. */
+const SLOT_RETRIES = 8;
 
 /**
  * Agent Long-Term Memory built directly on Linux Filesystem semantics ("Everything is a File").
@@ -62,6 +72,21 @@ function renderMemoryMarkdown(input: RememberInput, isoNow: string): string {
   return `${fm}${input.content.trim()}\n`;
 }
 
+function isCode(e: unknown, code: string): boolean {
+  return e instanceof PosixError && e.code === code;
+}
+
+/** The `key:` line of a note's front matter, as remember wrote it. */
+function frontmatterKey(text: string): string | null {
+  if (!text.startsWith("---\n")) return null;
+  const end = text.indexOf("\n---", 4);
+  const head = end === -1 ? "" : text.slice(4, end);
+  for (const line of head.split("\n")) {
+    if (line.startsWith("key: ")) return line.slice("key: ".length);
+  }
+  return null;
+}
+
 export class AgentMemory {
   private readonly vfs: LinuxVfsEngine;
   readonly layout: MemoryLayoutConfig;
@@ -105,33 +130,113 @@ export class AgentMemory {
     return joinPath(this.tierDir(tier), filename);
   }
 
-  /** Persist a structured Markdown memory note into the configured tier (atomic + indexed). */
+  /**
+   * Persist a structured Markdown memory note into the configured tier (atomic + indexed).
+   *
+   * A memory never silently replaces a different one:
+   * - episodic notes are observations, so a second note with the same slug on the same day
+   *   is stored beside the first as `slug-2.md`, `slug-3.md`, ...
+   * - semantic, procedural and working notes are facts keyed by `key`: remembering the same
+   *   key again updates that note, while a different key that happens to share its slug
+   *   (`"Rate limits"` and `"rate-limits"`) gets its own `-N` file.
+   */
   async remember(input: RememberInput): Promise<{ path: string; version: number; tier: MemoryTier }> {
-    const iso = new Date().toISOString();
-    const path = this.pathFor(input.tier, input.key, iso);
-    const body = renderMemoryMarkdown(input, iso);
-    const stat = await this.vfs.writeFile(path, body, {
-      branch: input.branch ?? this.defaultBranch,
-      createParents: true,
-      actor: input.actor,
-    });
-    return { path, version: stat.version, tier: input.tier };
+    const created = await this.store(input, { updateSameKey: input.tier !== "episodic" });
+    return { path: created.path, version: created.version, tier: input.tier };
   }
 
-  /** Layer-by-layer parallel memory recall across working / semantic / episodic / procedural tiers. */
+  /** Write a new note into the first free slot, or over the note that holds the same key. */
+  private async store(
+    input: RememberInput,
+    opts: { updateSameKey: boolean; xattrs?: (path: string) => XattrWrite[] },
+  ): Promise<{ path: string; version: number }> {
+    const iso = new Date().toISOString();
+    const base = this.pathFor(input.tier, input.key, iso);
+    const stem = base.slice(0, -".md".length);
+    const body = renderMemoryMarkdown(input, iso);
+    const branch = input.branch ?? this.defaultBranch;
+    const write = async (path: string, expectedVersion: number) =>
+      this.vfs.writeFile(path, body, {
+        branch,
+        createParents: true,
+        expectedVersion,
+        actor: input.actor,
+        xattrs: opts.xattrs?.(path),
+      });
+
+    for (let n = 1; n <= MAX_SLOTS; n++) {
+      const path = n === 1 ? base : `${stem}-${n}.md`;
+      slot: for (let attempt = 0; attempt < SLOT_RETRIES; attempt++) {
+        try {
+          const stat = await write(path, 0);
+          return { path, version: stat.version };
+        } catch (e) {
+          if (!isCode(e, "EAGAIN")) throw e;
+        }
+        // The slot is taken. Only the note holding the same key may be replaced.
+        if (!opts.updateSameKey) break slot;
+        let current: { version: number; text: string };
+        try {
+          const st = this.vfs.stat(path, { branch, actor: input.actor });
+          current = { version: st.version, text: await this.vfs.readText(path, { branch, actor: input.actor }) };
+        } catch (e) {
+          if (isCode(e, "ENOENT")) continue slot; // deleted in between: try to create it again
+          throw e;
+        }
+        if (frontmatterKey(current.text) !== input.key) break slot;
+        try {
+          const stat = await write(path, current.version);
+          return { path, version: stat.version };
+        } catch (e) {
+          if (!isCode(e, "EAGAIN")) throw e; // changed in between: look again
+        }
+      }
+    }
+    throw new PosixError("EEXIST", `no free memory path for key '${input.key}' after ${MAX_SLOTS} tries`, {
+      path: base,
+      syscall: "remember",
+    });
+  }
+
+  /**
+   * Layer-by-layer parallel memory recall across working / semantic / episodic / procedural tiers.
+   *
+   * Only the memory tree is searched, never the rest of the workspace. Memories that a newer
+   * one superseded are left out unless `includeSuperseded` is set.
+   */
   async recall(
     query: string,
-    opts?: { tier?: MemoryTier; branch?: string; limit?: number; deepScan?: boolean; actor?: ActorContext },
+    opts?: {
+      tier?: MemoryTier;
+      branch?: string;
+      limit?: number;
+      deepScan?: boolean;
+      includeSuperseded?: boolean;
+      actor?: ActorContext;
+    },
   ): Promise<LayeredSearchResult> {
-    const cwd = opts?.tier ? this.tierDir(opts.tier) : this.layout.rootDir;
-    return this.vfs.search(query, {
-      branch: opts?.branch ?? this.defaultBranch,
+    const cwd = normalizePath(opts?.tier ? this.tierDir(opts.tier) : this.layout.rootDir);
+    const branch = opts?.branch ?? this.defaultBranch;
+    const limit = Math.max(1, Math.min(100, Math.floor(opts?.limit ?? 8)));
+    const result = await this.vfs.search(query, {
+      branch,
       cwd,
+      pathPrefix: cwd,
       glob: `${cwd}/**/*`,
-      limit: opts?.limit ?? 8,
+      // Ask for more than the caller wants, so dropping superseded notes still leaves enough.
+      limit: opts?.includeSuperseded ? limit : Math.min(100, limit * 2),
       deepScan: opts?.deepScan,
       actor: opts?.actor,
     });
+    if (opts?.includeSuperseded) return result;
+    const hits = result.hits.filter((h) => {
+      try {
+        return this.vfs.getXattr(h.path, SUPERSEDED_BY_XATTR, { branch, actor: opts?.actor }) === null;
+      } catch {
+        return false; // gone or unreadable since the search ran
+      }
+    });
+    return { ...result, hits: hits.slice(0, limit), truncated: result.truncated || hits.length > limit };
   }
 
   /** Remove an outdated memory entry safely (reversible via trash by default). */
@@ -171,16 +276,30 @@ export class AgentMemory {
     return { path, version: stat.version };
   }
 
-  /** Supersede an outdated memory with a newer verified record, preserving provenance via xattrs. */
+  /**
+   * Supersede an outdated memory with a newer verified record, preserving provenance via xattrs.
+   *
+   * One transaction: the new note, its `memory.supersedes` link and the old note's
+   * `memory.superseded_by` link all land together, or none do (for example when `oldPath`
+   * does not exist). The new note always gets its own file, even when it reuses the old key.
+   */
   async supersede(
     oldPath: string,
     replacement: RememberInput,
   ): Promise<{ oldPath: string; newPath: string; version: number; tier: MemoryTier }> {
     const branch = replacement.branch ?? this.defaultBranch;
-    const created = await this.remember({ ...replacement, branch });
-    this.vfs.setXattr(oldPath, "memory.superseded_by", created.path, { branch, actor: replacement.actor });
-    this.vfs.setXattr(created.path, "memory.supersedes", oldPath, { branch, actor: replacement.actor });
-    return { oldPath, newPath: created.path, version: created.version, tier: created.tier };
+    const old = normalizePath(oldPath);
+    const created = await this.store(
+      { ...replacement, branch },
+      {
+        updateSameKey: false,
+        xattrs: (newPath) => [
+          { name: SUPERSEDES_XATTR, value: old },
+          { path: old, name: SUPERSEDED_BY_XATTR, value: newPath },
+        ],
+      },
+    );
+    return { oldPath: old, newPath: created.path, version: created.version, tier: replacement.tier };
   }
 
   /** Export all memory entries (with content & xattr provenance) for portable backups or migrations. */

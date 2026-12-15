@@ -712,6 +712,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         query: { type: "string" },
         tier: { type: "string", enum: ["episodic", "semantic", "procedural", "working"] },
         limit: { type: "integer", minimum: 0 },
+        includeSuperseded: { type: "boolean", description: "Also return memories that a newer one superseded" },
         branch: { type: "string" },
       },
       required: ["query"],
@@ -1328,6 +1329,7 @@ export async function dispatchMcpTool(
       return mem.recall(String(a.query), {
         tier: a.tier as MemoryTier | undefined,
         limit: typeof a.limit === "number" ? a.limit : 8,
+        includeSuperseded: a.includeSuperseded === true,
         branch,
         actor,
       });
