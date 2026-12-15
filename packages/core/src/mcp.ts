@@ -672,7 +672,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_branches",
     category: "branch",
-    description: "List branches with their parent, fork depth and head.",
+    description: "List branches with their parent, fork depth and head (only the branches this key may use).",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -688,13 +688,13 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_snapshots",
     category: "branch",
-    description: "List named snapshots with their branch and commit.",
+    description: "List named snapshots with their branch and commit (only on branches this key may use).",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "fs_diff",
     category: "branch",
-    description: "Diff file-level changes between two branches or snapshots.",
+    description: "Diff file-level changes between two branches or snapshots (only paths this key may read).",
     inputSchema: {
       type: "object",
       properties: { from: { type: "string" }, to: { type: "string" } },
@@ -891,7 +891,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_statfs",
     category: "admin",
-    description: "Return filesystem & CAS deduplication telemetry (branches, files, physical vs logical bytes, dedup %).",
+    description: "Return filesystem & CAS deduplication telemetry (branches, files, physical vs logical bytes, dedup %). Needs an admin key.",
     inputSchema: {
       type: "object",
       properties: { branch: { type: "string" } },
@@ -900,7 +900,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_audit",
     category: "admin",
-    description: "Retrieve per-agent audit log events.",
+    description: "Retrieve per-agent audit log events. Needs an admin key.",
     inputSchema: {
       type: "object",
       properties: { limit: { type: "integer", minimum: 0 }, agent: { type: "string" }, branch: { type: "string" } },
@@ -1557,14 +1557,14 @@ export async function dispatchMcpTool(
     case "fs_restore":
       return vfs.restore(String(a.name), { actor });
     case "fs_branches":
-      return vfs.listBranches();
+      return vfs.listBranches({ actor });
     case "fs_delete_branch":
       vfs.deleteBranch(String(a.name), { actor });
       return { ok: true, deleted: String(a.name) };
     case "fs_snapshots":
-      return vfs.listSnapshots();
+      return vfs.listSnapshots({ actor });
     case "fs_diff":
-      return vfs.diff(String(a.from), String(a.to));
+      return vfs.diff(String(a.from), String(a.to), { actor });
     case "fs_merge":
       return vfs.merge(String(a.sourceBranch), String(a.targetBranch), {
         strategy: (a.strategy as "abort" | "ours" | "theirs" | undefined) ?? "abort",
@@ -1626,12 +1626,13 @@ export async function dispatchMcpTool(
         actor,
       });
     case "fs_statfs":
-      return vfs.statfs(branch);
+      return vfs.statfs(branch, { actor });
     case "fs_audit":
       return vfs.auditLog({
         limit: typeof a.limit === "number" ? a.limit : 50,
         agent: typeof a.agent === "string" ? a.agent : undefined,
         branch: typeof a.branch === "string" ? a.branch : undefined,
+        actor,
       });
     case "fs_gc":
       return vfs.gc({ gracePeriodMs: typeof a.gracePeriodMs === "number" ? a.gracePeriodMs : undefined, actor });

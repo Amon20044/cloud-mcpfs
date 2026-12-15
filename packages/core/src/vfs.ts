@@ -1,4 +1,4 @@
-import { assertAccess, DEFAULT_ACTOR } from "./auth.ts";
+import { assertAccess, branchAllowed, DEFAULT_ACTOR, pathAllowed } from "./auth.ts";
 import { chunkAndHash, sha256Hex } from "./cdc.ts";
 import { resolveMcpfsConfig, type McpfsConfig, type PartialMcpfsConfig } from "./config.ts";
 import { basename, dirname, globToRegExp, joinPath, normalizePath, resolveSymlinkTarget, splitPath } from "./path.ts";
@@ -2470,10 +2470,13 @@ export class LinuxVfsEngine {
     return info;
   }
 
-  listBranches(): BranchInfo[] {
+  /** All branches; an actor with a branch allowlist sees only those branches. */
+  listBranches(opts?: { actor?: ActorContext }): BranchInfo[] {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    assertAccess(actor, "read", { syscall: "listBranches" });
     const rows = this.sql.all<BranchRow>("SELECT * FROM branches ORDER BY id ASC");
     const byId = new Map(rows.map((r) => [r.id, r.name]));
-    return rows.map((r) => ({
+    return rows.filter((r) => branchAllowed(actor, r.name)).map((r) => ({
       id: r.id,
       name: r.name,
       parentBranch: r.parent_id !== null ? (byId.get(r.parent_id) ?? null) : null,
@@ -2571,7 +2574,10 @@ export class LinuxVfsEngine {
     return info;
   }
 
-  listSnapshots(): SnapshotInfo[] {
+  /** All snapshots; an actor with a branch allowlist sees only snapshots of those branches. */
+  listSnapshots(opts?: { actor?: ActorContext }): SnapshotInfo[] {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    assertAccess(actor, "read", { syscall: "listSnapshots" });
     const rows = this.sql.all<{
       name: string;
       branch_name: string;
@@ -2584,7 +2590,7 @@ export class LinuxVfsEngine {
        FROM snapshots s JOIN branches b ON b.id = s.branch_id
        ORDER BY s.created_at DESC`,
     );
-    return rows.map((r) => ({
+    return rows.filter((r) => branchAllowed(actor, r.branch_name)).map((r) => ({
       name: r.name,
       branch: r.branch_name,
       seq: r.seq,
@@ -2882,10 +2888,25 @@ export class LinuxVfsEngine {
     throw new PosixError("ENOENT", `ref '${ref}' not found`);
   }
 
-  diff(fromRef: string, toRef: string): DiffEntry[] {
+  /** The branch a ref (a branch, a snapshot, or `snap:<name>`) reads, resolved as resolveRefChain does. */
+  private refBranchName(ref: string): string {
+    const snapName = ref.startsWith("snap:") ? ref.slice(5) : ref;
+    if (!ref.startsWith("snap:") && this.sql.first<BranchRow>("SELECT * FROM branches WHERE name = ?", ref)) return ref;
+    const snap = this.sql.first<{ branch_id: number }>("SELECT branch_id FROM snapshots WHERE name = ?", snapName);
+    if (!snap) throw new PosixError("ENOENT", `ref '${ref}' not found`);
+    return this.getBranchById(snap.branch_id).name;
+  }
+
+  /**
+   * Files that differ between two refs. The actor needs read access to both refs' branches,
+   * and an actor jailed to path prefixes sees only entries inside them.
+   */
+  diff(fromRef: string, toRef: string, opts?: { actor?: ActorContext }): DiffEntry[] {
+    const actor = opts?.actor ?? DEFAULT_ACTOR;
+    for (const ref of [fromRef, toRef]) assertAccess(actor, "read", { branch: this.refBranchName(ref), syscall: "diff" });
     const baseMap = this.snapshotTreeMap(this.resolveRefChain(fromRef));
     const tgtMap = this.snapshotTreeMap(this.resolveRefChain(toRef));
-    const allPaths = new Set([...baseMap.keys(), ...tgtMap.keys()]);
+    const allPaths = new Set([...baseMap.keys(), ...tgtMap.keys()].filter((p) => pathAllowed(actor, p)));
     const entries: DiffEntry[] = [];
 
     for (const path of [...allPaths].sort()) {
@@ -3271,7 +3292,9 @@ export class LinuxVfsEngine {
     this.sql.run("DELETE FROM locks WHERE branch_id = ? AND path = ? AND holder = ?", branch.id, norm, actor.agent);
   }
 
-  auditLog(opts?: { limit?: number; agent?: string; branch?: string }): AuditEvent[] {
+  /** The audit log of every agent's writes; admin only. */
+  auditLog(opts?: { limit?: number; agent?: string; branch?: string; actor?: ActorContext }): AuditEvent[] {
+    assertAccess(opts?.actor ?? DEFAULT_ACTOR, "admin", { syscall: "audit" });
     const limit = clampLimit(opts?.limit, 100, 1000);
     const conds: string[] = [];
     const params: (string | number)[] = [];
@@ -3306,7 +3329,9 @@ export class LinuxVfsEngine {
   }
 
   /** Storage & deduplication telemetry (Linux `statfs` + CAS efficiency). */
-  statfs(branchName = this.config.defaultBranch): StatFs {
+  /** Storage telemetry for the whole workspace; admin only, since it counts every file. */
+  statfs(branchName = this.config.defaultBranch, opts?: { actor?: ActorContext }): StatFs {
+    assertAccess(opts?.actor ?? DEFAULT_ACTOR, "admin", { branch: branchName, syscall: "statfs" });
     const branch = this.getBranch(branchName);
     const chain = this.branchChain(branch);
     const tree = this.snapshotTreeMap(chain);
