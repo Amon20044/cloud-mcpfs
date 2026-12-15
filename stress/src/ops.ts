@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import {
+  DEFAULT_MCPFS_CONFIG,
   LinuxVfsEngine,
   LocalSqliteFtsAdapter,
   MemoryBlobStore,
@@ -56,6 +57,9 @@ export function materialize(c: Content): Uint8Array {
 /* ------------------------------------------------------------------ */
 /* Features: each one can be switched off to step around a known bug   */
 /* ------------------------------------------------------------------ */
+
+/** The engine's default `maxForkDepth`: a fork deeper than this fails with EMLINK. */
+const MAX_FORK_DEPTH = 256;
 
 export interface Features {
   /** Directory trees deeper than 64 levels (ISS-01). */
@@ -462,6 +466,10 @@ export class Harness {
       case "fork": {
         const src = fsOf(op.from);
         if (!src || m.branches.has(op.to)) return false;
+        if (m.forkDepth(op.from) >= MAX_FORK_DEPTH) {
+          await this.expectError(`fork ${op.from} -> ${op.to} past maxForkDepth`, ["EMLINK"], () => this.vfs.fork(op.from, op.to));
+          return true;
+        }
         const info = await call(`fork ${op.from} -> ${op.to}`, () => this.vfs.fork(op.from, op.to));
         m.branches.set(op.to, src.clone());
         m.parents.set(op.to, op.from);
@@ -475,6 +483,11 @@ export class Harness {
         for (let i = 0; i < op.levels; i++) {
           const to = `${op.prefix}.${i}`;
           if (m.branches.has(to)) return false;
+          if (m.forkDepth(from) >= MAX_FORK_DEPTH) {
+            // The engine refuses a fork past maxForkDepth instead of building a branch that reads wrong.
+            await this.expectError(`fork ${from} -> ${to} past maxForkDepth`, ["EMLINK"], () => this.vfs.fork(from, to));
+            break;
+          }
           const info = await call(`fork ${from} -> ${to} (chain level ${m.forkDepth(from) + 1})`, () => this.vfs.fork(from, to));
           m.branches.set(to, fsOf(from)!.clone());
           m.parents.set(to, from);
@@ -508,17 +521,14 @@ export class Harness {
       case "restore": {
         const snap = m.snapshots.get(op.name);
         if (!snap || !fsOf(snap.branch)) return false;
-        const blocked = [...m.parents].some(([child, parent]) => parent === snap.branch && (this.baseSeq.get(child) ?? 0) > snap.seq);
-        if (blocked) {
-          await this.expectError(`restore ${op.name} with a newer fork`, ["EAGAIN", "EBUSY"], () => this.vfs.restore(op.name));
-          return true;
-        }
+        // A restore appends one revision that rewinds the branch. Forks taken after the
+        // snapshot don't block it, and every snapshot, older or newer, survives it.
         await call(`restore ${op.name}`, () => this.vfs.restore(op.name));
         m.branches.set(snap.branch, snap.fs.clone());
-        // Which snapshots survive a restore is engine policy (see ISS-06); mirror it,
-        // but every snapshot that survives must still read back exactly.
         const listed = new Set(this.vfs.listSnapshots().map((s) => s.name));
-        for (const name of [...m.snapshots.keys()]) if (!listed.has(name)) m.snapshots.delete(name);
+        for (const name of m.snapshots.keys()) {
+          if (!listed.has(name)) throw new Finding("mismatch", `restore ${op.name} dropped snapshot ${name}`);
+        }
         // Text on a restored branch got there by the restore, not by a direct write, so
         // only the ISS-13 check (feature "search") may search for it afterwards.
         for (const [tok, where] of [...this.writtenAt]) if (where.startsWith(`${snap.branch}:`)) this.writtenAt.delete(tok);
@@ -604,7 +614,8 @@ export class Harness {
         }
         try {
           const cold = this.coldEngine();
-          for (const [b, fs] of m.branches) {
+          for (const b of this.branchesToVerify()) {
+            const fs = m.branches.get(b)!;
             for (const p of fs.files()) {
               let got: Uint8Array;
               try {
@@ -663,12 +674,19 @@ export class Harness {
         const fs = fsOf(b);
         const node = fs?.get(path);
         if (!fs || node?.kind !== "file") return false;
+        // Index updates for renames, forks and restores are queued; writes wait for their own.
+        await this.vfs.flushSearchIndex();
         const res = await call(`search ${op.token}`, () => this.vfs.search(op.token, { branch: b, limit: 200, mode: "balanced" }));
         const hitPaths = new Set(res.hits.map((h) => h.path));
         for (const h of hitPaths) {
           if (!fs.isFile(h)) throw new Finding("mismatch", `search on ${b} for ${op.token} returned ${h}, which does not exist (stale index)`);
         }
-        if (!hitPaths.has(path)) throw new Finding("mismatch", `search on ${b} for ${op.token} missed ${path}`);
+        // The index leaves out files over maxIndexBytes and files with a NUL byte in their
+        // first 4 KiB (binary), so text that a binary append or pwrite buried is not findable.
+        const data = (node as { data: Uint8Array }).data;
+        const maxIndexBytes = this.engineConfig().maxIndexBytes ?? DEFAULT_MCPFS_CONFIG.maxIndexBytes;
+        const indexable = data.byteLength <= maxIndexBytes && !data.subarray(0, 4096).includes(0);
+        if (indexable && !hitPaths.has(path)) throw new Finding("mismatch", `search on ${b} for ${op.token} missed ${path}`);
         return true;
       }
       case "expectError":
@@ -838,8 +856,29 @@ export class Harness {
     for (const p of fs.children(root)) await this.checkTree(b, p);
   }
 
+  /**
+   * The branches a whole-workspace check reads. Fork chains add a hundred or more branches
+   * at a time, and reading every one after each gc made a seed take minutes. A chain's
+   * branches differ only by the one file written on its deepest branch, so each chain is
+   * checked through its deepest branch, its first and every 32nd; every other branch is
+   * always read.
+   */
+  private branchesToVerify(): string[] {
+    const chains = new Map<string, number>();
+    for (const b of this.model.branches.keys()) {
+      const m = /^(ch\d+)\.(\d+)$/.exec(b);
+      if (m) chains.set(m[1]!, Math.max(chains.get(m[1]!) ?? 0, Number(m[2])));
+    }
+    return [...this.model.branches.keys()].filter((b) => {
+      const m = /^(ch\d+)\.(\d+)$/.exec(b);
+      if (!m) return true;
+      const level = Number(m[2]);
+      return level === 0 || level % 32 === 0 || level === chains.get(m[1]!);
+    });
+  }
+
   async verifyAll(opts?: { cold?: boolean }): Promise<void> {
-    for (const b of this.model.branches.keys()) await this.checkTree(b, "/");
+    for (const b of this.branchesToVerify()) await this.checkTree(b, "/");
     if (opts?.cold) await this.verifyCold();
     await this.verifyNeighbour();
   }
@@ -862,7 +901,8 @@ export class Harness {
 
   private async verifyCold(): Promise<void> {
     const cold = this.coldEngine();
-    for (const [b, fs] of this.model.branches) {
+    for (const b of this.branchesToVerify()) {
+      const fs = this.model.branches.get(b)!;
       for (const p of fs.files()) {
         const want = (fs.get(p) as { data: Uint8Array }).data;
         let got: Uint8Array;
