@@ -17,7 +17,7 @@ import type { SqlAdapter } from "./storage.ts";
  */
 
 /** The schema version this build of Cloud MCPFS creates and expects. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const VERSION_KEY = "schema_version";
 
@@ -168,8 +168,32 @@ const migration3: Migration = {
   },
 };
 
+/* ==================== Migration 4: merge history ==================== */
+
+/**
+ * Adds `merges`, one row per completed merge. Databases from before have no rows, so their
+ * next merge starts from the fork point exactly as before.
+ */
+const migration4: Migration = {
+  version: 4,
+  name: "0004_merge_history",
+  up({ sql }) {
+    sql.exec(`CREATE TABLE IF NOT EXISTS merges (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_branch_id  INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  target_branch_id  INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  source_seq        INTEGER NOT NULL CHECK (source_seq >= 0),
+  target_seq        INTEGER NOT NULL CHECK (target_seq >= 0),
+  created_at        INTEGER NOT NULL,
+  created_by        TEXT NOT NULL,
+  CHECK (source_branch_id != target_branch_id)
+)`);
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_merges_pair ON merges(target_branch_id, source_branch_id)");
+  },
+};
+
 /** Every migration, oldest first. Version 1 is the schema released before versioning. */
-export const MIGRATIONS: readonly Migration[] = [migration2, migration3];
+export const MIGRATIONS: readonly Migration[] = [migration2, migration3, migration4];
 
 /* ==================== Runner ==================== */
 
