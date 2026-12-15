@@ -36,14 +36,14 @@ Cloud-MCPFS separates logical POSIX paths from immutable content-addressed R2/S3
 
 | # | System | Status | Capabilities |
 | :-: | --- | --- | --- |
-| **01** | **Cloud File System** | **Production** | Stable-node POSIX VFS (`inodes`/`dentries`/symlinks/hardlinks), inline `<=16 KiB` + FastCDC R2 CAS, **56 canonical tools**, surgical line & unified-diff editing (`preview_patch`/`apply_patch`), `idempotencyKey`, `expectedVersion` CAS, per-file version history, reversible trash, branch-scoped xattrs, session-isolated `SessionNavigator`, Python FUSE3 mount |
-| **02** | **Cloud Memory** | **Production** | 4-tier `AgentMemory` (`working`, `episodic`, `semantic`, `procedural`), 4-layer parallel recall, `list`, `update`, `supersede` (xattr provenance), session CoW forks & O(1) rollback — no vector DB required |
-| **03** | **Cloud Workspace** | **Production** | SQLite-backed workspace (a sharded Durable Object per workspace on the optional Worker template), O(1) CoW `fork`, named `snapshot`, instant `restore`, `diff`, conflict-checked 3-way `merge`, Hibernatable WS `inotify`, RBAC, audit log, grace-period GC |
+| **01** | **Cloud File System** | **Beta** | Stable-node POSIX VFS (`inodes`/`dentries`/symlinks/hardlinks), inline `<=16 KiB` + FastCDC R2 CAS, **56 canonical tools**, surgical line & unified-diff editing (`preview_patch`/`apply_patch`), `idempotencyKey`, `expectedVersion` CAS, per-file version history, reversible trash, branch-scoped xattrs, session-isolated `SessionNavigator`, Python FUSE3 mount |
+| **02** | **Cloud Memory** | **Beta** | 4-tier `AgentMemory` (`working`, `episodic`, `semantic`, `procedural`), 4-layer parallel recall, `list`, `update`, `supersede` (xattr provenance), session CoW forks & O(1) rollback — no vector DB required |
+| **03** | **Cloud Workspace** | **Beta** | SQLite-backed workspace (a sharded Durable Object per workspace on the optional Worker template), O(1) CoW `fork`, named `snapshot`, instant `restore`, `diff`, conflict-checked 3-way `merge`, Hibernatable WS `inotify`, RBAC, audit log, grace-period GC |
 | **04** | **Cloud Computer** | **Contract / Roadmap** | Typed `ComputeProvider` interface (`@mcpfs/core`) for optional temporary Sandbox / Docker / K8s / GPU compute attached to permanent workspaces |
 | **05** | **Cloud Knowledge** | **Contract / Roadmap** | Typed `SourceConnector` & `SourceProvenance` contracts for optional bulk resumable ingestion pipelines |
 | **06** | **Cloud Agent Runtime** | **Contract / Roadmap** | Typed `DurableJobSpec` & fenced `ResourceLease` contracts for 24×7 scheduled/event-driven agents |
 
-See [docs/CAPABILITY-MATRIX.md](./docs/CAPABILITY-MATRIX.md) for the honest Phase 00 audit (including explicit non-claims such as kernel `mmap`, Unix sockets, and block devices) and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for Mermaid deep-dives.
+"Beta" means implemented, tested and usable today, before a 1.0 API freeze; see [Status](#status) for the fixes still in review. See [docs/CAPABILITY-MATRIX.md](./docs/CAPABILITY-MATRIX.md) for the honest Phase 00 audit (including explicit non-claims such as kernel `mmap`, Unix sockets, and block devices) and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for Mermaid deep-dives.
 
 ---
 
@@ -55,18 +55,26 @@ See [docs/CAPABILITY-MATRIX.md](./docs/CAPABILITY-MATRIX.md) for the honest Phas
 
 ---
 
-## Production Use Cases
+## What You Can Build
+
+Each of these is a single runnable file in [`examples/`](./examples) (25 in all). They run offline: the ones that use a language model play a short script of the tool calls a model would make, and switch to a real model when you set `OPENAI_API_KEY` + `OPENAI_MODEL` or `ANTHROPIC_API_KEY` + `ANTHROPIC_MODEL`. CI runs every one of them on every pull request.
 
 <p align="center">
-  <img src="./assets/mockup-use-cases.png" alt="Cloud-MCPFS Production Agent Use Cases" width="100%" />
+  <img src="./assets/mockup-use-cases.png" alt="Cloud-MCPFS agent use cases" width="100%" />
 </p>
 
-Explore full walkthroughs and code recipes in [docs/USE-CASES.md](./docs/USE-CASES.md):
-1. **Multi-Agent Coding Swarms:** Spawn 25–100 parallel CoW forks (`0.026 ms` locally, **96.15% storage saved** across 25 forks of a 2 MiB workspace) and merge cleanly with 3-way conflict detection.
-2. **24×7 Research & Monitoring Agents:** Keep workspaces and memory permanent while acquiring compute only during active bursts (30 s every 15 min = **48 min/day vs 1,440 min/day**, up to **96.7% compute time reduction**).
-3. **Cross-Framework Persistent Brain:** Share one diffable, rollback-safe Markdown memory filesystem across Claude, OpenAI / DeepSeek, Vercel AI SDK, LangGraph, and MCP clients.
-4. **Resource-Bounded Corpus Search:** Parallel `L0:cwd` + `L1:tree` + `L2:SQLite FTS5` + budget-capped `L3:R2` (`quick` / `balanced` / `deep` / `adaptive`) with `extensions`, `exclude`, `maxScanBytes`, `deadlineMs`, and `usage` telemetry.
-5. **Human + AI Collaborative Workspaces:** Mount any branch locally via Linux FUSE3 (`/mnt/mcpfs`) while remote agents co-edit over Streamable HTTP `/mcp` with `flock`, `inotify`, and reversible `trash`.
+| Use case | What the agent does | Example |
+| --- | --- | --- |
+| **Coding agent with review** | Works on its own branch, patches a file, renames a symbol across the repo, runs the tests from the branch, and merges only if `main` didn't move. | [23-coding-agent-patch](./examples/23-coding-agent-patch.ts) |
+| **Personal AI assistant** | Keeps a todo list, a journal and long-term memory on disk. Every chat runs on its own session branch and is merged when the chat ends, so the next chat (a new process) still knows what the last one learned. | [21-personal-ai-agent](./examples/21-personal-ai-agent.ts) |
+| **Multi-agent team** | Three agents run at once, each jailed to its own folder and branch; an editor merges their work and the audit log shows who changed what. | [22-multi-agent-sandbox](./examples/22-multi-agent-sandbox.ts) |
+| **Knowledge base with citations** | Retrieves with the drive's own search (paths, SQLite FTS5, bounded deep scan) and answers citing `path:line`. No vector database. | [24-rag-knowledge-base](./examples/24-rag-knowledge-base.ts) |
+| **Memory that outlives the chat** | A LangGraph agent stores what it learns as Markdown files and recalls it in a new conversation. | [17-langgraph-react-agent](./examples/17-langgraph-react-agent.ts) |
+| **Safe code review** | A streaming reviewer that only gets read-only tools, so even a prompt-injected model can't change a file. | [15-vercel-ai-sdk-streaming](./examples/15-vercel-ai-sdk-streaming.ts) |
+| **Workflow with retries** | A LangGraph `StateGraph` plans, writes, reviews and retries on one branch, with a snapshot to roll the whole run back. | [18-langgraph-workflow](./examples/18-langgraph-workflow.ts) |
+| **Inbox and notes automation** | Sorts a folder of support emails (OpenAI SDK), or turns meeting notes into action items and remembered decisions (Anthropic SDK). | [19](./examples/19-openai-sdk-agent.ts), [20](./examples/20-anthropic-sdk-agent.ts) |
+
+More background and architectures for each scenario: [docs/USE-CASES.md](./docs/USE-CASES.md).
 
 ---
 
@@ -124,51 +132,66 @@ The gap is mostly network round trips: the engine answers metadata from SQLite i
 | `packages/core` | `@mcpfs/core` | Zero-dependency Linux VFS engine, FastCDC CAS, SQLite/DO/R2/S3/D1 adapters, resource-aware 4-layer search, `AgentMemory`, `SessionNavigator`, 56-tool MCP JSON-RPC server, Pillars 4–6 extension contracts |
 | `packages/worker` | `@mcpfs/worker` | Cloudflare Worker API gateway, sharded SQLite Durable Object (`McpfsWorkspace`), D1 FTS5 migration, Hibernatable WebSocket `inotify` watch |
 | `packages/sdk` | `@mcpfs/sdk` | Typed HTTP client, Node `fs.promises` adapter, `RemoteAgentMemory`, and **OpenAI / Anthropic / Vercel AI / LangChain / MCP** zero-dep adapters |
-| `packages/cli` | `@mcpfs/cli` | Linux CLI (`mcpfs ls`, `cat --lines X:Y`, `copy-lines`, `occurrences`, `search`, `fork`, `snapshot`, `merge`, `statfs`, `gc`) |
+| `packages/cli` | `@mcpfs/cli` | `mcpfs stdio` and `mcpfs serve` (MCP servers over your own SQLite and bucket), plus file commands (`mcpfs ls`, `cat --lines X:Y`, `search`, `fork`, `merge`, ...) that talk to the Worker's HTTP API |
 | `packages/fuse` | `mcpfs-fuse` | Python Linux FUSE3 mount bridge (`python mcpfs_fuse.py <url> /mnt/mcpfs`) |
 | `skills/cloud-mcpfs` | Agent Skill | Standard `SKILL.md` + progressive `references/{filesystem,memory,runtime}.md` teaching agents surgical editing, budgeted search, memory provenance & safety |
+| `examples` | | 25 runnable examples: the drive, MCP, the Worker client, Vercel AI SDK, LangChain, LangGraph, OpenAI and Anthropic SDKs, and end-to-end agents |
+| `stress` | | Randomized stress tests: random operation sequences checked against a reference model, shrunk to a replayable trace on failure |
 | `benchmarks` | `benchmarks` | Reproducible benchmark suite: `bench:local`, `bench:scale` (up to 10M entries), optional `bench:cloud`, plus report generator |
 
 ---
 
-## Quickstart (100% Self-Hosted, Bring Your Own R2 / S3 / SQLite)
+## Quickstart (Self-Hosted: Your SQLite, Your R2 / S3 or Local Disk)
 
-Cloud-MCPFS is a **self-hosted library and MCP server** you plug directly into your own app, agent runtime, Docker container, or Cloudflare account. There is no hosted third-party server or vendor lock-in.
+Cloud-MCPFS is a library and an MCP server that you run yourself: inside your app or agent runtime, as a local MCP server, or on your own Cloudflare account. There is no hosted service.
 
 ```bash
 git clone https://github.com/Amon20044/cloud-mcpfs.git
 cd cloud-mcpfs
-cp .env.example .env   # add your own R2 / S3 credentials (or leave blank for local disk CAS)
 pnpm install
 pnpm build
-pnpm check             # Typecheck + 9 test files (25 Vitest suites)
+pnpm check             # typecheck + the Vitest suites
+
+# then try the examples (Node 22.13+)
+cd examples && pnpm install
+pnpm start 01-quickstart.ts
+pnpm all               # all 25
 ```
 
-### 1. Plug Directly Into Any Node / TypeScript Agent (Zero Server Needed)
+Storage settings are read from the environment (`cp .env.example .env`). With no bucket configured, chunks go to a local folder.
 
-Uses built-in Node SQLite + SQLite FTS5 BM25 + your own R2 / S3 bucket (or local disk CAS if R2 env vars are unset):
+### 1. In Your Own Node / TypeScript Agent (No Server)
 
 ```ts
 import { createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
 
 loadDotEnv(".env");
-const drive = createSelfHostedMcpfs(); // auto-connects to your R2/S3 + local SQLite + FTS5
+const drive = createSelfHostedMcpfs(); // SQLite file + your R2/S3 bucket, or local disk
 
-// Single 56-tool canonical registry -> drop into any framework:
-const openai = drive.openAI({ branch: "main" });
-const claude = drive.anthropic({ categories: ["read", "write", "search", "memory"] });
-const vercel = drive.vercelAI({ readOnly: true });
-const langchain = drive.langChain();
-
-// Or call POSIX & CoW operations directly:
-await drive.vfs.fork("main", "agent-01");
-await drive.vfs.writeFile("/src/plan.md", "# Agent Drive\n", { branch: "agent-01", createParents: true });
-const hits = await drive.vfs.search("Agent Drive", { mode: "balanced" });
+await drive.vfs.writeFile("/notes/plan.md", "# Plan\n", { createParents: true });
+drive.vfs.fork("main", "agent-01");                       // O(1) copy-on-write branch
+await drive.vfs.editFile("/notes/plan.md", "# Plan", "# Plan v2", { branch: "agent-01" });
+const hits = await drive.vfs.search("plan", { mode: "balanced" });
+await drive.memory.remember({ tier: "semantic", key: "user timezone", content: "Works from UTC+05:30." });
 ```
 
-### 2. Plug Into Claude Desktop, Cursor, or T3 Code (`mcpfs stdio` or `mcpfs serve`)
+The same 56 tools, ready for each framework. Trim them with `include`, `categories` or `readOnly`, and pin them with `branch` + `lockBranch` and an `actor` (scopes, path prefixes, branches):
 
-**Local MCP `stdio` (zero hosted server, reads `.env` for BYO R2 / S3):**
+```ts
+const tools = { readOnly: false, branch: "agent-01", lockBranch: true };
+
+const openai = drive.openAI(tools);        // { tools, handleToolCall } for Chat Completions
+const anthropic = drive.anthropic(tools);  // { tools, handleToolUse } for Messages
+const langchain = drive.langChain(tools);  // { name, description, schema, func }[]
+const vercel = drive.vercelAI(tools);      // { description, inputSchema, execute } per tool
+```
+
+With AI SDK 5 or later, wrap each Vercel AI tool as `tool({ description, inputSchema: jsonSchema(def.inputSchema), execute: def.execute })`; [`examples/_shared/ai-sdk.ts`](./examples/_shared/ai-sdk.ts) has a ready helper. Full agent loops for each framework are in [`examples/`](./examples) (14 to 20).
+
+### 2. As an MCP Server for Claude Desktop, Claude Code, Cursor and Other Hosts
+
+**`mcpfs stdio`**, started by the host:
+
 ```json
 {
   "mcpServers": {
@@ -176,7 +199,7 @@ const hits = await drive.vfs.search("Agent Drive", { mode: "balanced" });
       "command": "node",
       "args": ["/path/to/cloud-mcpfs/packages/cli/dist/index.js", "stdio"],
       "env": {
-        "MCPFS_SQLITE_PATH": "./.mcpfs/workspace.db",
+        "MCPFS_SQLITE_PATH": "/path/to/agent-drive/workspace.db",
         "R2_S3_ENDPOINT": "https://<account-id>.r2.cloudflarestorage.com",
         "R2_BUCKET": "my-agent-drive",
         "R2_ACCESS_KEY_ID": "<your-key>",
@@ -187,14 +210,21 @@ const hits = await drive.vfs.search("Agent Drive", { mode: "balanced" });
 }
 ```
 
-**Or run your own Streamable HTTP `/mcp` server in Docker / VPS / localhost:**
+**`mcpfs serve`**, Streamable HTTP at `/mcp` (plus `GET /health`):
+
 ```bash
-node packages/cli/dist/index.js serve --port 8787
+node packages/cli/dist/index.js serve --port 8787            # listens on 127.0.0.1 only
+
+# Beyond localhost (Docker, a VPS), keys are required:
+MCPFS_HOST=0.0.0.0 MCPFS_API_KEYS="ci:read+write:<secret-16+-chars>, viewer:read:<secret>" \
+  node packages/cli/dist/index.js serve --port 8787
 ```
+
+Clients send `Authorization: Bearer <secret>`; each key's name becomes the agent in the audit log and its scopes decide what it may do. `MCPFS_API_KEY` alone still works as one key with every scope. Examples [10](./examples/10-mcp-stdio-client.ts) and [11](./examples/11-mcp-http-serve.ts) connect the official MCP client to each server.
 
 ### 3. Optional: Deploy on Your Own Cloudflare Account (`packages/worker`)
 
-If you want global edge execution with SQLite Durable Objects + D1 FTS5 + R2 on **your own** Cloudflare account, `packages/worker` is included as an optional deployment template:
+`packages/worker` is a deployment template: a Worker in front of one SQLite Durable Object per workspace, chunks in R2, and optional D1 FTS5.
 
 ```bash
 npx wrangler r2 bucket create mcpfs
@@ -202,20 +232,38 @@ npx wrangler r2 bucket create mcpfs
 # npx wrangler d1 create mcpfs-index
 # npx wrangler d1 execute mcpfs-index --remote --file packages/worker/migrations/0001_mcpfs_d1_index.sql
 pnpm --filter @mcpfs/worker deploy
-npx wrangler secret put MCPFS_API_KEY --config packages/worker/wrangler.jsonc
+npx wrangler secret put MCPFS_API_KEYS --config packages/worker/wrangler.jsonc
 ```
+
+The Worker answers `503` until keys are set (each at least 16 characters). For local `wrangler dev` only, `MCPFS_INSECURE_NO_AUTH=1` turns auth off. Talk to it with `McpfsClient` from `@mcpfs/sdk`, or point an MCP host at `https://<worker>/mcp?workspace=<name>`; [example 12](./examples/12-worker-client.ts) does both.
+
+---
+
+## Status
+
+Cloud-MCPFS is pre-1.0. The engine, memory, search and MCP server are implemented and tested, and APIs may still change. Fixes found in a full review are landing as small pull requests, each with a test that fails before the fix: garbage collection on deep trees and under concurrent writes, reads of missing data, deep fork chains, restore, server and Worker authentication, and stricter MCP argument checking. Until they merge, run `gc` only on data you can restore, and don't expose `mcpfs serve` or the Worker beyond localhost without keys. Open work: [pull requests](https://github.com/Amon20044/cloud-mcpfs/pulls).
+
+---
+
+## Development
+
+- `pnpm check` builds, typechecks and runs the Vitest suites. [CONTRIBUTING.md](./CONTRIBUTING.md) and [docs/ENGINEERING.md](./docs/ENGINEERING.md) cover the workflow and the SQLite standards (numbered migrations, one transaction per multi-row change).
+- `pnpm stress` runs randomized operation sequences against a reference model and shrinks any failure to a replayable trace ([stress/README.md](./stress/README.md)). CI runs fresh seeds on every pull request and a longer soak nightly.
+- `cd examples && pnpm all` runs all 25 examples; CI does the same with no API keys.
+- Every pull request adds a short note in [`changes/`](./changes) instead of editing `CHANGELOG.md`, so parallel pull requests never conflict.
 
 ---
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Top-level architecture, 6-pillar model, stable node storage, 4-layer search, and disposable compute lifecycle.
-- [docs/USE-CASES.md](./docs/USE-CASES.md) — 6 production use cases with architectures and SDK code recipes.
-- [docs/CAPABILITY-MATRIX.md](./docs/CAPABILITY-MATRIX.md) — Honest Phase 00 audit of implemented features, extension contracts, and explicit non-claims.
-- [docs/SYSTEM-DESIGN.md](./docs/SYSTEM-DESIGN.md) — Deep dive into overlay MVCC, FastCDC, crash safety, and zero-hardcoding configuration.
-- [docs/AGENT-MEMORY.md](./docs/AGENT-MEMORY.md) — Building a forkable, rollback-safe long-term memory brain on Linux FS semantics.
-- [skills/cloud-mcpfs/SKILL.md](./skills/cloud-mcpfs/SKILL.md) — Agent Skill package with progressive references.
-- [BENCHMARKS.md](./BENCHMARKS.md) — Scale benchmark (10K to 10M entries), local kernel and FastCDC results, and the optional Worker-template reference run.
+- [examples/README.md](./examples/README.md): what each of the 25 examples shows and how to run them with a real model.
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md): top-level architecture, the six systems, stable node storage, 4-layer search and the disposable compute lifecycle.
+- [docs/USE-CASES.md](./docs/USE-CASES.md): use cases with architectures and SDK recipes.
+- [docs/CAPABILITY-MATRIX.md](./docs/CAPABILITY-MATRIX.md): what is implemented, what is a contract only, and explicit non-claims.
+- [docs/SYSTEM-DESIGN.md](./docs/SYSTEM-DESIGN.md): overlay MVCC, FastCDC, crash safety and configuration.
+- [docs/AGENT-MEMORY.md](./docs/AGENT-MEMORY.md): a forkable, rollback-safe long-term memory on Linux filesystem semantics.
+- [skills/cloud-mcpfs/SKILL.md](./skills/cloud-mcpfs/SKILL.md): the Agent Skill with progressive references.
+- [BENCHMARKS.md](./BENCHMARKS.md): scale benchmark (10K to 10M entries), local kernel and FastCDC results, and the Worker-template reference run.
 
 ## Glama MCP Listing
 
