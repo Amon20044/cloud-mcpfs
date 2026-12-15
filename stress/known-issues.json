@@ -1,0 +1,50 @@
+{
+  "$comment": "Open bugs the stress run steps around in PR mode, keyed by the living-plan ID. When a fix lands, set status to \"fixed\" in the same PR: the generator then exercises that area on every PR and the nightly run treats a repeat as a regression.",
+  "issues": {
+    "ISS-01": {
+      "status": "open",
+      "feature": "deepPaths",
+      "title": "gc deletes chunks of files deeper than 64 folders"
+    },
+    "ISS-02": {
+      "status": "open",
+      "feature": "gcRace",
+      "title": "gc races with writes that add or reuse chunks"
+    },
+    "ISS-03": {
+      "status": "open",
+      "feature": "corruptBlob",
+      "title": "A missing chunk reads as zeros instead of an error"
+    },
+    "ISS-04": {
+      "status": "open",
+      "feature": "crossWorkspace",
+      "title": "gc in one workspace deletes blobs another workspace still uses"
+    },
+    "ISS-05": {
+      "status": "open",
+      "feature": "deepForks",
+      "title": "Forks deeper than 128 levels read the wrong data"
+    },
+    "ISS-13": {
+      "status": "open",
+      "feature": "search",
+      "title": "Search index goes stale after rename, copy, restore and similar"
+    },
+    "ISS-14": {
+      "status": "open",
+      "feature": "concurrentAppend",
+      "title": "appendFile, pwrite and truncate lose concurrent updates"
+    },
+    "ISS-16": {
+      "status": "open",
+      "feature": "mcpIsError",
+      "title": "MCP tool failures sent as JSON-RPC errors, not isError results"
+    },
+    "ISS-28": {
+      "status": "open",
+      "feature": "mcpEnvelope",
+      "title": "handleMcpRequest throws on non-object requests; one POST of null stops mcpfs serve"
+    }
+  }
+}

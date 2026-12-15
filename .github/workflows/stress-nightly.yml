@@ -1,0 +1,83 @@
+name: Stress (nightly)
+
+# Long randomized runs that would be too slow for every PR:
+#   soak: many fresh seeds with known issues stepped around; any finding is a new bug.
+#   hunt: one focused run per open known issue, to show which still reproduce and
+#         whether anything fails that no known issue explains.
+# Each run's seeds come from the run id, so every night explores new sequences.
+
+on:
+  schedule:
+    - cron: "41 21 * * *" # 21:41 UTC, 03:11 IST
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Seeds for the soak job"
+        default: "60"
+      ops:
+        description: "Filesystem operations per seed"
+        default: "800"
+      start_seed:
+        description: "First seed (empty: derived from the run id)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-nightly
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Soak
+        env:
+          SEEDS: ${{ github.event.inputs.seeds || '60' }}
+          OPS: ${{ github.event.inputs.ops || '800' }}
+          START: ${{ github.event.inputs.start_seed }}
+        run: |
+          start="${START:-$(( GITHUB_RUN_ID % 1000000 * 100 ))}"
+          pnpm stress --seeds "$SEEDS" --start-seed "$start" --ops "$OPS" --mcp-calls 300 --time-budget 2100
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-soak-${{ github.run_id }}
+          path: stress/out
+          retention-days: 30
+
+  hunt:
+    name: hunt known issues
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Fails only on a finding that no open known issue explains.
+      - name: Hunt
+        run: pnpm stress:hunt --seeds 40 --start-seed "$(( GITHUB_RUN_ID % 1000000 * 100 + 50 ))" --ops 300 --mcp-calls 120 --shrink-budget 20 --time-budget 2100
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-hunt-${{ github.run_id }}
+          path: stress/out
+          retention-days: 30
