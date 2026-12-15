@@ -53,3 +53,36 @@ describe("Self-hosted plug-in library (SQLite + FTS5 + LocalFileBlobStore / BYO 
     }
   });
 });
+
+describe("createSelfHostedMcpfs reads config from the environment through configFromEnv", () => {
+  it("treats empty variables as unset", () => {
+    const drive = createSelfHostedMcpfs({
+      sqlitePath: ":memory:",
+      env: { MCPFS_BRANCH: "", DEFAULT_BRANCH: "", MCPFS_TENANT: "", MCPFS_WORKSPACE: "" },
+    });
+    expect(drive.vfs.config.defaultBranch).toBe("main");
+    expect(drive.vfs.config.tenantId).toBe("default");
+    expect(drive.vfs.workspaceId).toBe("default");
+  });
+
+  it("stops on a bad number instead of quietly using the default", () => {
+    expect(() => createSelfHostedMcpfs({ sqlitePath: ":memory:", env: { MAX_FORK_DEPTH: "lots" } })).toThrow(/MAX_FORK_DEPTH/);
+  });
+
+  it("reads the settings that had no variable before", () => {
+    const drive = createSelfHostedMcpfs({ sqlitePath: ":memory:", env: { LOCK_TTL_MS: "1234", GC_GRACE_MS: "5" } });
+    expect(drive.vfs.config.defaultLockTtlMs).toBe(1234);
+    expect(drive.vfs.config.defaultGcGraceMs).toBe(5);
+  });
+
+  it("lets opts.config win field by field, including inside memory", () => {
+    const drive = createSelfHostedMcpfs({
+      sqlitePath: ":memory:",
+      env: { MEMORY_ROOT_DIR: "/notes", MAX_FORK_DEPTH: "9" },
+      config: { maxForkDepth: 3, memory: { sessionBranchPrefix: "s/" } },
+    });
+    expect(drive.vfs.config.maxForkDepth).toBe(3);
+    expect(drive.vfs.config.memory.rootDir).toBe("/notes");
+    expect(drive.vfs.config.memory.sessionBranchPrefix).toBe("s/");
+  });
+});

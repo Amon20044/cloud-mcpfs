@@ -84,6 +84,14 @@ export const DEFAULT_MCPFS_CONFIG: McpfsConfig = {
 };
 
 export function resolveMcpfsConfig(overrides?: PartialMcpfsConfig): McpfsConfig {
+  const cdcMinSize = overrides?.cdcMinSize ?? DEFAULT_MCPFS_CONFIG.cdcMinSize;
+  const cdcAvgSize = overrides?.cdcAvgSize ?? DEFAULT_MCPFS_CONFIG.cdcAvgSize;
+  const cdcMaxSize = overrides?.cdcMaxSize ?? DEFAULT_MCPFS_CONFIG.cdcMaxSize;
+  if (!(cdcMinSize >= 1 && cdcMinSize <= cdcAvgSize && cdcAvgSize <= cdcMaxSize)) {
+    throw new RangeError(
+      `chunk sizes must satisfy 1 <= cdcMinSize <= cdcAvgSize <= cdcMaxSize, got ${cdcMinSize}, ${cdcAvgSize}, ${cdcMaxSize}`,
+    );
+  }
   const rootDir = overrides?.memory?.rootDir ?? DEFAULT_MEMORY_LAYOUT.rootDir;
   const cleanRoot = rootDir.replace(/\/+$/, "") || "/memory";
   return {
@@ -93,9 +101,9 @@ export function resolveMcpfsConfig(overrides?: PartialMcpfsConfig): McpfsConfig 
     blobScope: parseBlobScope(overrides?.blobScope),
     maxForkDepth: positiveInt("maxForkDepth", overrides?.maxForkDepth ?? DEFAULT_MCPFS_CONFIG.maxForkDepth),
     inlineThresholdBytes: overrides?.inlineThresholdBytes ?? DEFAULT_MCPFS_CONFIG.inlineThresholdBytes,
-    cdcMinSize: overrides?.cdcMinSize ?? DEFAULT_MCPFS_CONFIG.cdcMinSize,
-    cdcAvgSize: overrides?.cdcAvgSize ?? DEFAULT_MCPFS_CONFIG.cdcAvgSize,
-    cdcMaxSize: overrides?.cdcMaxSize ?? DEFAULT_MCPFS_CONFIG.cdcMaxSize,
+    cdcMinSize,
+    cdcAvgSize,
+    cdcMaxSize,
     hotCacheMaxBytes: overrides?.hotCacheMaxBytes ?? DEFAULT_MCPFS_CONFIG.hotCacheMaxBytes,
     maxSymlinkDepth: overrides?.maxSymlinkDepth ?? DEFAULT_MCPFS_CONFIG.maxSymlinkDepth,
     defaultLockTtlMs: overrides?.defaultLockTtlMs ?? DEFAULT_MCPFS_CONFIG.defaultLockTtlMs,
@@ -114,7 +122,74 @@ export function resolveMcpfsConfig(overrides?: PartialMcpfsConfig): McpfsConfig 
   };
 }
 
-/** Parse optional numeric environment variable safely without hardcoding. */
+/**
+ * Every environment variable that sets a config value, in one table. `configFromEnv` reads it,
+ * and so the Worker, `createSelfHostedMcpfs` and `.env.example` agree on names and defaults:
+ * a variable that is unset or empty leaves the default from `DEFAULT_MCPFS_CONFIG`.
+ */
+export const MCPFS_ENV_VARS = [
+  { name: "MCPFS_BRANCH", key: "defaultBranch", kind: "string" },
+  { name: "DEFAULT_BRANCH", key: "defaultBranch", kind: "string" },
+  { name: "BLOB_KEY_PREFIX", key: "blobKeyPrefix", kind: "string" },
+  { name: "BLOB_SCOPE", key: "blobScope", kind: "blobScope" },
+  { name: "MAX_FORK_DEPTH", key: "maxForkDepth", kind: "count" },
+  { name: "INLINE_THRESHOLD_BYTES", key: "inlineThresholdBytes", kind: "count" },
+  { name: "CDC_MIN_BYTES", key: "cdcMinSize", kind: "count" },
+  { name: "CDC_AVG_BYTES", key: "cdcAvgSize", kind: "count" },
+  { name: "CDC_MAX_BYTES", key: "cdcMaxSize", kind: "count" },
+  { name: "HOT_CACHE_BYTES", key: "hotCacheMaxBytes", kind: "count" },
+  { name: "MAX_SYMLINK_DEPTH", key: "maxSymlinkDepth", kind: "count" },
+  { name: "LOCK_TTL_MS", key: "defaultLockTtlMs", kind: "count" },
+  { name: "MAX_LOCK_TTL_MS", key: "maxLockTtlMs", kind: "count" },
+  { name: "GC_GRACE_MS", key: "defaultGcGraceMs", kind: "count" },
+  { name: "SEARCH_CONCURRENCY", key: "maxSearchConcurrency", kind: "count" },
+  { name: "MAX_INDEX_BYTES", key: "maxIndexBytes", kind: "count" },
+  { name: "MEMORY_ROOT_DIR", key: "memory.rootDir", kind: "string" },
+] as const;
+
+/**
+ * Config overrides from environment variables (see `MCPFS_ENV_VARS`), to pass to
+ * `resolveMcpfsConfig` or an engine's `config`. Only variables that are set and non-empty
+ * appear, so defaults live in one place. When two variables set the same value, the first in
+ * the table wins (`MCPFS_BRANCH` over `DEFAULT_BRANCH`). Values that are not strings, such as
+ * a Worker's bindings, are ignored.
+ *
+ * A number that is not a whole number of zero or more fails with a RangeError naming the
+ * variable, instead of quietly running with the default.
+ */
+export function configFromEnv(env: Readonly<Record<string, unknown>>): PartialMcpfsConfig {
+  const out: Record<string, unknown> = {};
+  const memory: Record<string, string> = {};
+  for (const v of MCPFS_ENV_VARS) {
+    const raw = env[v.name];
+    if (typeof raw !== "string" || raw.trim() === "") continue;
+    const text = raw.trim();
+    let value: unknown;
+    if (v.kind === "count") {
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) {
+        throw new RangeError(`${v.name} must be a whole number of 0 or more, got '${raw}'`);
+      }
+      value = Number(text);
+    } else if (v.kind === "blobScope") {
+      value = parseBlobScope(text);
+    } else {
+      value = text;
+    }
+    if (v.key.startsWith("memory.")) {
+      const k = v.key.slice("memory.".length);
+      if (!(k in memory)) memory[k] = value as string;
+    } else if (!(v.key in out)) {
+      out[v.key] = value;
+    }
+  }
+  if (Object.keys(memory).length > 0) out.memory = memory;
+  return out as PartialMcpfsConfig;
+}
+
+/**
+ * Parse optional numeric environment variable safely without hardcoding.
+ * @deprecated Falls back to the default on a bad value without saying so. Use `configFromEnv`.
+ */
 export function envNum(val: string | undefined, fallback: number): number {
   if (!val) return fallback;
   const n = Number(val);
