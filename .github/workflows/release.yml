@@ -1,0 +1,120 @@
+name: Release
+
+# Cut a release by pushing a tag that matches the package versions:
+#   pnpm changelog 1.1.0 && (bump packages/*/package.json to 1.1.0) && git tag v1.1.0 && git push --tags
+# The workflow re-verifies the tagged commit, packs the publishable packages,
+# writes the GitHub Release from CHANGELOG.md and, only when the repository
+# variable NPM_PUBLISH is "true", publishes to npm with provenance.
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)release, for example v1.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  verify:
+    name: verify tagged commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Tag matches package versions
+        run: node scripts/ci/check-release-version.mjs "$TAG"
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: Pack publishable packages
+        run: |
+          mkdir -p dist-pack
+          pnpm -r --filter @mcpfs/core --filter @mcpfs/sdk --filter @mcpfs/cli pack --pack-destination dist-pack
+          node scripts/ci/check-tarballs.mjs dist-pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist-pack/*.tgz
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist-pack
+      - name: Release notes from CHANGELOG.md
+        run: node scripts/ci/release-notes.mjs "$TAG" > release-notes.md
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--verify-tag --title "$TAG" --notes-file release-notes.md)
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-pack/*.tgz --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" dist-pack/*.tgz "${flags[@]}"
+          fi
+
+  npm:
+    name: publish to npm
+    needs: github-release
+    # Off until the maintainer opts in: set repository variable NPM_PUBLISH=true and secret NPM_TOKEN.
+    if: vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: "true"
+        run: |
+          tag=latest
+          case "$TAG" in *-*) tag=next ;; esac
+          pnpm -r --filter @mcpfs/core --filter @mcpfs/sdk --filter @mcpfs/cli publish --access public --no-git-checks --tag "$tag"
