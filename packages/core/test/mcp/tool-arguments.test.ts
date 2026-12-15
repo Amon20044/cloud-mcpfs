@@ -133,7 +133,7 @@ describe("MCP tool arguments are checked against the tool's schema (ISS-29)", ()
     const { vfs } = await engineWithHistory();
     const audit = await call(vfs, "fs_audit", { limit: 2 });
     expect(audit.error).toBeUndefined();
-    expect((audit.result as { structuredContent: unknown[] }).structuredContent).toHaveLength(2);
+    expect((audit.result as { structuredContent: { items: unknown[] } }).structuredContent.items).toHaveLength(2);
     // SDK adapters add `branch` to every call, including tools whose schema has no branch.
     const fork = await call(vfs, "fs_fork", { newBranch: "exp", branch: "main" });
     expect(fork.error).toBeUndefined();
