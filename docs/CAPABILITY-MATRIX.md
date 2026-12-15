@@ -69,7 +69,7 @@ This document honestly reconciles the full Cloud-MCPFS 6-system specification ag
 | --- | --- | --- |
 | `diff_files`, `diff` (branches/snapshots), `checksum`, `verify_checksum` | **Implemented** | LCS unified diff + SHA-256 verification |
 | `list_versions`, `restore_version` | **Implemented** | Reads immutable `inode_revs`; restores as new forward version |
-| `fork`, `snapshot`, `restore`, `merge` (3-way conflict detection) | **Implemented** | Overlay MVCC in SQLite DO |
+| `fork`, `snapshot`, `restore`, `merge` (3-way conflict detection) | **Implemented** | Overlay MVCC in SQLite DO. `restore` appends a revision that rewinds files, directories, xattrs and the trash; newer snapshots and later forks stay valid |
 | `chmod`, `chown`, `utimes`, `flock` / `funlock`, RBAC, `audit_log` | **Implemented** | Server-side `ActorContext` authorization + TTL locks |
 | `setfattr`, `getfattr`, `listxattr`, `removexattr` | **Implemented** | Branch-scoped versioned `xattrs` table |
 | Live change stream (`inotify`) | **Implemented** | Hibernatable WebSocket `/watch` in Durable Object |

@@ -6,7 +6,8 @@
  *   (strictly monotonic within the workspace).
  * - A child branch records `(parent_id, base_seq)` in 1 row -> O(1) CoW fork regardless of
  *   workspace file count or size, and parent mutations after `base_seq` never bleed into child.
- * - Snapshots record `(branch_id, seq)` in 1 row -> O(1) instant snapshots and rollback.
+ * - Snapshots record `(branch_id, seq)` in 1 row -> O(1) instant snapshots. Restore appends one
+ *   revision that rewinds what changed since the snapshot (cost grows with those changes).
  * - Small files (<= 16 KiB) store bytes inline in `inode_revs.inline_data`; larger files
  *   reference immutable FastCDC chunks in `inode_chunks` -> R2 CAS `blobs`.
  */

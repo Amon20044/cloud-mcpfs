@@ -2031,7 +2031,14 @@ export class LinuxVfsEngine {
     }));
   }
 
-  /** Instant rollback of a branch to a named snapshot (or fork from snapshot). */
+  /**
+   * Roll a branch back to a named snapshot.
+   *
+   * Restore appends: it writes one new revision that makes every inode, directory entry
+   * and xattr changed since the snapshot look as it did at the snapshot. Nothing is
+   * deleted, so newer snapshots, forks taken after the snapshot and file history stay
+   * valid, and restoring a newer snapshot undoes the restore.
+   */
   restore(snapshotName: string, opts?: { actor?: ActorContext }): SnapshotInfo {
     const actor = opts?.actor ?? DEFAULT_ACTOR;
     const snap = this.sql.first<{
@@ -2044,39 +2051,154 @@ export class LinuxVfsEngine {
     }>("SELECT * FROM snapshots WHERE name = ?", snapshotName);
     if (!snap) throw new PosixError("ENOENT", `snapshot '${snapshotName}' not found`, { syscall: "restore" });
 
-    const branch = this.getBranchById(snap.branch_id);
-    assertAccess(actor, "write", { branch: branch.name, syscall: "restore" });
+    const branchName = this.getBranchById(snap.branch_id).name;
+    assertAccess(actor, "write", { branch: branchName, syscall: "restore" });
 
+    let seq = 0;
     this.sql.transaction(() => {
-      // Ensure no child branches depend on sequences beyond snap.seq on this branch
-      const child = this.sql.first<{ name: string }>(
-        "SELECT name FROM branches WHERE parent_id = ? AND base_seq > ? LIMIT 1",
-        branch.id,
+      const branch = this.getBranchById(snap.branch_id);
+      const bid = branch.id;
+      const atSnap = this.branchChain(branch, snap.seq);
+      const ts = this.now();
+
+      const inos = this.sql.all<{ ino: number }>(
+        "SELECT DISTINCT ino FROM inode_revs WHERE branch_id = ? AND seq > ? AND seq <= ?",
+        bid,
         snap.seq,
+        branch.head_seq,
       );
-      if (child) {
-        throw new PosixError(
-          "EAGAIN",
-          `cannot rewind '${branch.name}' before fork '${child.name}'`,
-          { syscall: "restore" },
-        );
+      const dentries = this.sql.all<{ parent_ino: number; name: string }>(
+        "SELECT DISTINCT parent_ino, name FROM dentry_revs WHERE branch_id = ? AND seq > ? AND seq <= ?",
+        bid,
+        snap.seq,
+        branch.head_seq,
+      );
+      const xattrKeys = this.sql.all<{ ino: number; name: string }>(
+        "SELECT DISTINCT ino, name FROM xattrs WHERE branch_id = ? AND seq > ? AND seq <= ?",
+        bid,
+        snap.seq,
+        branch.head_seq,
+      );
+
+      if (inos.length + dentries.length + xattrKeys.length > 0) {
+        seq = this.nextSeq();
+        for (const { ino } of inos) {
+          const then = this.latestInodeRevAt(atSnap, ino);
+          if (then) {
+            this.writeInodeRev(bid, seq, then);
+          } else {
+            // Created after the snapshot: tombstone it, keeping its last shape.
+            const now = this.latestInodeRevAt(this.branchChain(branch), ino)!;
+            this.writeInodeRev(bid, seq, { ...now, deleted: 1, ctime_ms: ts });
+          }
+        }
+        for (const d of dentries) {
+          const child = this.readDentryAt(atSnap, d.parent_ino, d.name);
+          this.writeDentryRev(bid, d.parent_ino, d.name, seq, child, child === null ? 1 : 0);
+        }
+        for (const x of xattrKeys) {
+          const then = this.xattrAt(atSnap, x.ino, x.name);
+          this.sql.run(
+            "INSERT INTO xattrs (branch_id, ino, name, seq, value, deleted) VALUES (?, ?, ?, ?, ?, ?)",
+            bid,
+            x.ino,
+            x.name,
+            seq,
+            then,
+            then === null ? 1 : 0,
+          );
+        }
+        this.bumpHeadSeq(bid, seq);
       }
-      this.sql.run("DELETE FROM dentry_revs WHERE branch_id = ? AND seq > ?", branch.id, snap.seq);
-      this.sql.run("DELETE FROM inode_revs WHERE branch_id = ? AND seq > ?", branch.id, snap.seq);
-      this.sql.run("DELETE FROM snapshots WHERE branch_id = ? AND seq > ?", branch.id, snap.seq);
-      this.bumpHeadSeq(branch.id, snap.seq);
+
+      this.reconcileTrash(bid, ts);
+      // Writes made after the snapshot were rewound; let an agent's retry apply them again.
+      this.sql.run(
+        "DELETE FROM idempotency_keys WHERE branch = ? AND created_at > ?",
+        branch.name,
+        snap.created_at,
+      );
       this.audit(actor, branch.name, "restore", "/", `${snapshotName}@${snap.seq}`);
     });
 
-    this.emitWatch(snap.seq, branch.name, "RESTORE", "/", actor, snapshotName);
+    this.emitWatch(seq || snap.seq, branchName, "RESTORE", "/", actor, snapshotName);
     return {
       name: snap.name,
-      branch: branch.name,
+      branch: branchName,
       seq: snap.seq,
       message: snap.message,
       createdAtMs: snap.created_at,
       createdBy: snap.created_by,
     };
+  }
+
+  /** Newest revision of an inode on a chain, tombstones included. */
+  private latestInodeRevAt(chain: BranchSlice[], ino: number): InodeRow | null {
+    for (const s of chain) {
+      const row = this.sql.first<InodeRow>(
+        "SELECT * FROM inode_revs WHERE branch_id = ? AND ino = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+        s.branchId,
+        ino,
+        s.maxSeq,
+      );
+      if (row) return row;
+    }
+    return null;
+  }
+
+  private xattrAt(chain: BranchSlice[], ino: number, name: string): string | null {
+    for (const s of chain) {
+      const row = this.sql.first<{ value: string | null; deleted: number }>(
+        "SELECT value, deleted FROM xattrs WHERE branch_id = ? AND ino = ? AND name = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+        s.branchId,
+        ino,
+        name,
+        s.maxSeq,
+      );
+      if (row) return row.deleted ? null : row.value;
+    }
+    return null;
+  }
+
+  /**
+   * Derive each trash entry's state from the tree: an entry is in the trash when its
+   * inode still exists but no live directory entry points at it. Used after a restore,
+   * which can bring trashed items back or put restored ones back in the trash.
+   */
+  private reconcileTrash(branchId: number, ts: number): void {
+    const chain = this.branchChain(this.getBranchById(branchId));
+    const branchIds = chain.map((c) => c.branchId);
+    const entries = this.sql.all<{ id: string; child_ino: number; restored_at: number | null }>(
+      "SELECT id, child_ino, restored_at FROM trash_entries WHERE branch_id = ?",
+      branchId,
+    );
+    for (const e of entries) {
+      const inodeLive = this.readInodeAt(chain, e.child_ino) !== null;
+      const inTrash = inodeLive && !this.isLinked(chain, branchIds, e.child_ino);
+      if (inTrash && e.restored_at !== null) {
+        this.sql.run("UPDATE trash_entries SET restored_at = NULL WHERE id = ?", e.id);
+      } else if (!inTrash && e.restored_at === null) {
+        this.sql.run("UPDATE trash_entries SET restored_at = ? WHERE id = ?", ts, e.id);
+      }
+    }
+  }
+
+  /** True if some live directory entry (in a live parent) points at `ino` on this chain. */
+  private isLinked(chain: BranchSlice[], branchIds: number[], ino: number): boolean {
+    for (const ids of batches(branchIds, SQL_MAX_PARAMS - 1)) {
+      const candidates = this.sql.all<{ parent_ino: number; name: string }>(
+        `SELECT DISTINCT parent_ino, name FROM dentry_revs
+         WHERE child_ino = ? AND branch_id IN (${ids.map(() => "?").join(", ")})`,
+        ino,
+        ...ids,
+      );
+      for (const c of candidates) {
+        if (this.readDentryAt(chain, c.parent_ino, c.name) === ino && this.readInodeAt(chain, c.parent_ino) !== null) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private snapshotTreeMap(chain: BranchSlice[]): Map<string, InodeRow> {
