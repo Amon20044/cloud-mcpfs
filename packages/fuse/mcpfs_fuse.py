@@ -38,6 +38,7 @@ except ImportError:
 
 POSIX_NAME_TO_ERRNO: Dict[str, int] = {
     "ENOENT": errno.ENOENT,
+    "EIO": errno.EIO,
     "EEXIST": errno.EEXIST,
     "ENOTDIR": errno.ENOTDIR,
     "EISDIR": errno.EISDIR,

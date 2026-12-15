@@ -1511,46 +1511,71 @@ export class LinuxVfsEngine {
     return stat;
   }
 
+  /**
+   * Read `[offset, offset + length)` of a file's bytes.
+   *
+   * Never fills gaps: if the stored data does not cover the requested range exactly
+   * (missing inline bytes, a manifest with holes or overlaps, a missing or truncated
+   * chunk) the read fails with EIO. Returning zeros would hand corrupted data to the
+   * caller as if it were the file.
+   */
   private async materializeInode(inode: InodeRow, offset = 0, length?: number): Promise<Uint8Array> {
     if (inode.size === 0 || offset >= inode.size) return new Uint8Array(0);
     const end = length !== undefined ? Math.min(inode.size, offset + Math.max(0, length)) : inode.size;
     if (end <= offset) return new Uint8Array(0);
+    const corrupt = (why: string) =>
+      new PosixError("EIO", `stored data for inode ${inode.ino} is incomplete: ${why}`, { syscall: "read" });
 
     if (inode.storage === "inline") {
-      const buf = inode.inline_data ?? new Uint8Array(0);
+      const buf = inode.inline_data;
+      if (!buf || buf.byteLength !== inode.size) {
+        throw corrupt(`inline data has ${buf?.byteLength ?? 0} bytes, expected ${inode.size}`);
+      }
       return new Uint8Array(buf.subarray(offset, end));
     }
 
-    if (inode.storage === "cas" && inode.content_hash) {
-      const manifest = this.sql.all<ManifestRow>(
-        "SELECT * FROM file_manifests WHERE content_hash = ? ORDER BY ord ASC",
-        inode.content_hash,
-      );
-      // Only read chunks that overlap [offset, end) — true byte-range efficiency!
-      const overlapping = manifest.filter(
-        (m) => m.offset_bytes + m.length_bytes > offset && m.offset_bytes < end,
-      );
-      const fetched = await Promise.all(
-        overlapping.map(async (m) => {
-          const cached = this.cache.get(m.chunk_hash);
-          if (cached) return { m, data: cached };
-          const raw = await this.blobs.get(this.blobKey(m.chunk_hash));
-          if (!raw) throw new PosixError("ENOENT", `missing CAS blob '${m.chunk_hash}'`, { syscall: "read" });
-          this.cache.set(m.chunk_hash, raw);
-          return { m, data: raw };
-        }),
-      );
-      const out = new Uint8Array(end - offset);
-      for (const { m, data } of fetched) {
-        const sliceStart = Math.max(0, offset - m.offset_bytes);
-        const sliceEnd = Math.min(m.length_bytes, end - m.offset_bytes);
-        const destOffset = Math.max(0, m.offset_bytes - offset);
-        out.set(data.subarray(sliceStart, sliceEnd), destOffset);
-      }
-      return out;
+    if (inode.storage !== "cas" || !inode.content_hash) {
+      throw corrupt(`storage '${inode.storage}' holds no bytes for a ${inode.size}-byte file`);
     }
 
-    return new Uint8Array(0);
+    const manifest = this.sql.all<ManifestRow>(
+      "SELECT * FROM file_manifests WHERE content_hash = ? ORDER BY ord ASC",
+      inode.content_hash,
+    );
+    // The manifest must tile [0, size) exactly: contiguous, no gaps, no overlaps.
+    let expectedOffset = 0;
+    for (const m of manifest) {
+      if (m.offset_bytes !== expectedOffset || m.length_bytes <= 0) {
+        throw corrupt(`manifest chunk ${m.ord} starts at ${m.offset_bytes}, expected ${expectedOffset}`);
+      }
+      expectedOffset += m.length_bytes;
+    }
+    if (expectedOffset !== inode.size) {
+      throw corrupt(`manifest covers ${expectedOffset} of ${inode.size} bytes`);
+    }
+
+    // Only read chunks that overlap [offset, end).
+    const overlapping = manifest.filter((m) => m.offset_bytes + m.length_bytes > offset && m.offset_bytes < end);
+    const fetched = await Promise.all(
+      overlapping.map(async (m) => {
+        const cached = this.cache.get(m.chunk_hash);
+        const data = cached ?? (await this.blobs.get(this.blobKey(m.chunk_hash)));
+        if (!data) throw corrupt(`chunk '${m.chunk_hash}' is missing from blob storage`);
+        if (data.byteLength !== m.length_bytes) {
+          throw corrupt(`chunk '${m.chunk_hash}' has ${data.byteLength} bytes, expected ${m.length_bytes}`);
+        }
+        if (!cached) this.cache.set(m.chunk_hash, data);
+        return { m, data };
+      }),
+    );
+    const out = new Uint8Array(end - offset);
+    for (const { m, data } of fetched) {
+      const sliceStart = Math.max(0, offset - m.offset_bytes);
+      const sliceEnd = Math.min(m.length_bytes, end - m.offset_bytes);
+      const destOffset = Math.max(0, m.offset_bytes - offset);
+      out.set(data.subarray(sliceStart, sliceEnd), destOffset);
+    }
+    return out;
   }
 
   async readFile(rawPath: string, opts?: ReadOptions): Promise<Uint8Array> {
