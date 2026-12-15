@@ -227,3 +227,6 @@ export function createSelfHostedMcpfs(opts: SelfHostedMcpfsOptions = {}): SelfHo
 }
 
 export { handleMcpRequest } from "@mcpfs/core";
+
+/** API key helpers for servers built on the self-hosted drive (used by `mcpfs serve`). */
+export { ApiKeyAuthenticator, apiKeysFromEnv, checkServerAuth, parseApiKeys, type ApiKeyEntry } from "@mcpfs/core";

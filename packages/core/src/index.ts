@@ -5,6 +5,7 @@ export * from "./config.ts";
 export * from "./schema.ts";
 export * from "./storage.ts";
 export * from "./auth.ts";
+export * from "./api-keys.ts";
 export * from "./search.ts";
 export * from "./memory.ts";
 export * from "./session.ts";

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { McpfsClient } from "@mcpfs/sdk";
-import { createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
+import { ApiKeyAuthenticator, apiKeysFromEnv, checkServerAuth, createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
 
 function usage(): void {
   console.log(`Cloud MCPFS CLI — Self-Hosted Linux VFS & AI Agent Drive (SQLite + R2/S3)
@@ -16,7 +16,11 @@ Remote/HTTP Client Env:
   MCPFS_URL       Self-hosted server URL (default: http://127.0.0.1:8787)
   MCPFS_WORKSPACE Workspace name (default: default)
   MCPFS_BRANCH    Branch name (default: main)
-  MCPFS_API_KEY   Optional Bearer token
+  MCPFS_API_KEY   Bearer token (the client sends it; the server accepts it with every scope)
+
+Server Auth Env (serve):
+  MCPFS_API_KEYS  Named keys with scopes: name:read+write:secret, viewer:read:secret2 (or a JSON array)
+  MCPFS_INSECURE_NO_AUTH=1  Allow serving without keys on a non-loopback MCPFS_HOST
 
 Commands:
   ls [path]                     List directory entries (ls -l style)
@@ -80,18 +84,28 @@ async function main(): Promise<void> {
     const portIdx = args.indexOf("--port");
     const port = portIdx > 0 && args[portIdx + 1] ? Number(args[portIdx + 1]) : Number(process.env.MCPFS_PORT ?? 8787);
     const host = process.env.MCPFS_HOST ?? "127.0.0.1";
-    const apiKey = process.env.MCPFS_API_KEY;
+    // Fail before opening anything if the key config is wrong or the server would be open to the network.
+    const auth = new ApiKeyAuthenticator(apiKeysFromEnv(process.env));
+    const warning = checkServerAuth({ host, auth, allowNoAuth: process.env.MCPFS_INSECURE_NO_AUTH === "1" });
+    if (warning) console.error(`warning: ${warning}`);
     const drive = createSelfHostedMcpfs();
 
     const server = createServer(async (req, res) => {
       const url = new URL(req.url ?? "/", `http://${host}:${port}`);
+      const label = req.headers["x-mcpfs-agent"];
+      const agentLabel = Array.isArray(label) ? label[0] : label;
+      // With no keys (loopback or explicit opt-in) every caller is the local operator.
+      const actor = auth.isOpen
+        ? { agent: agentLabel ?? "mcp-http", scopes: ["read", "write", "admin"] as ("read" | "write" | "admin")[] }
+        : await auth.authenticate(req.headers.authorization, agentLabel);
       if (url.pathname === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, mode: "self-hosted", blobBackend: drive.blobBackend, sqlitePath: drive.sqlitePath }));
+        // Storage details only for authenticated callers.
+        res.end(JSON.stringify(actor ? { ok: true, mode: "self-hosted", blobBackend: drive.blobBackend, sqlitePath: drive.sqlitePath } : { ok: true }));
         return;
       }
-      if (apiKey && req.headers.authorization !== `Bearer ${apiKey}`) {
-        res.writeHead(401, { "content-type": "application/json" });
+      if (!actor) {
+        res.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" });
         res.end(JSON.stringify({ error: "Unauthorized" }));
         return;
       }
@@ -99,8 +113,6 @@ async function main(): Promise<void> {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        const agent = String(req.headers["x-mcpfs-agent"] ?? "mcp-http");
-        const actor = { agent, scopes: ["read", "write", "admin"] as ("read" | "write" | "admin")[] };
         const out = Array.isArray(body)
           ? await Promise.all(body.map((r) => drive.handleMcp(r, actor)))
           : await drive.handleMcp(body, actor);
