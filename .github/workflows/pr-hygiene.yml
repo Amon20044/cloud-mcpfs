@@ -32,6 +32,9 @@ jobs:
 
   dependencies:
     name: dependency review
+    # Needs the Dependency graph (Settings > Code security). Turn that on, then set the
+    # repository variable DEPENDENCY_REVIEW to "true" to run this check on every PR.
+    if: vars.DEPENDENCY_REVIEW == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read

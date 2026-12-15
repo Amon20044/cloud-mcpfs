@@ -20,13 +20,19 @@ the actions themselves.
 
 Nothing below is needed for PR checks; they run without secrets.
 
-1. **Branch protection on `main`:** require the checks `ci`, `conventional title`,
-   `dependency review` and `actionlint`. Add `stress (pr)` once the open P0 fixes land.
-2. **Worker deploys:** create the GitHub Environments `staging` and `production`
+1. **Branch protection on `main`:** require the checks `ci`, `conventional title` and
+   `actionlint`.
+2. **Dependency review (off until enabled):** turn on the Dependency graph
+   (Settings > Code security), set the repository variable `DEPENDENCY_REVIEW=true`, then
+   add `dependency review` to the required checks. Without the graph GitHub refuses the check.
+3. **Worker deploys:** create the GitHub Environments `staging` and `production`
    (Settings > Environments), add required reviewers to `production`, and add the secrets
    `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to each. Optional variable
    `WRANGLER_ENV` picks an `env.<name>` block in `packages/worker/wrangler.jsonc`.
-3. **npm publishing (off by default):** create the Environment `npm`, add the secret
+   Once the auth fix in the P0 stack is merged, the deployed Worker answers 503 until the
+   Worker secret `MCPFS_API_KEYS` is set (`wrangler secret put MCPFS_API_KEYS`, keys of at
+   least 16 characters), so set it once per environment before the first deploy.
+4. **npm publishing (off by default):** create the Environment `npm`, add the secret
    `NPM_TOKEN` (an automation token) and set the repository variable `NPM_PUBLISH=true`.
    Packages are published with npm provenance.
 
