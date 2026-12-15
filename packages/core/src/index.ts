@@ -9,6 +9,7 @@ export * from "./auth.ts";
 export * from "./api-keys.ts";
 export * from "./search.ts";
 export * from "./lines.ts";
+export * from "./patch.ts";
 export * from "./memory.ts";
 export * from "./session.ts";
 export * from "./extensions.ts";

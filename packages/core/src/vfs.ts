@@ -29,6 +29,7 @@ import {
   type WatchEvent,
 } from "./posix.ts";
 import { countLines, countNewlines, joinLines, splitLines } from "./lines.ts";
+import { applyUnifiedDiff, type AppliedPatch } from "./patch.ts";
 import { migrateSchema, type MigrationReport } from "./migrations.ts";
 import {
   executeLayeredSearch,
@@ -4199,103 +4200,24 @@ export class LinuxVfsEngine {
     const branch = opts?.branch ?? this.config.defaultBranch;
     const norm = normalizePath(rawPath);
     const original = await this.readText(norm, { branch, actor: opts?.actor });
-    const origLines = original === "" ? [] : original.split("\n");
-    const patchLines = unifiedDiff.replace(/\r\n/g, "\n").split("\n");
-
-    interface Hunk {
-      oldStart: number;
-      oldCount: number;
-      newStart: number;
-      newCount: number;
-      body: string[];
-    }
-    const hunks: Hunk[] = [];
-    let current: Hunk | null = null;
-    for (const line of patchLines) {
-      const hdr = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
-      if (hdr) {
-        if (current) hunks.push(current);
-        current = {
-          oldStart: Number(hdr[1]),
-          oldCount: hdr[2] !== undefined ? Number(hdr[2]) : 1,
-          newStart: Number(hdr[3]),
-          newCount: hdr[4] !== undefined ? Number(hdr[4]) : 1,
-          body: [],
-        };
-        continue;
-      }
-      if (!current) continue;
-      if (line.startsWith("\\ No newline")) continue;
-      if (line.startsWith(" ") || line.startsWith("+") || line.startsWith("-")) {
-        current.body.push(line);
-      }
-    }
-    if (current) hunks.push(current);
-    if (hunks.length === 0) {
-      throw new PosixError("EINVAL", "unified diff contains no valid @@ hunks", { path: norm, syscall: "applyPatch" });
-    }
-
-    const out: string[] = [];
-    let origCursor = 0; // 0-indexed into origLines
-    let added = 0;
-    let removed = 0;
-
-    for (const hunk of hunks) {
-      const targetIdx = Math.max(0, hunk.oldStart - 1);
-      if (targetIdx < origCursor || targetIdx > origLines.length) {
-        throw new PosixError("EAGAIN", `patch hunk at line ${hunk.oldStart} out of bounds`, {
-          path: norm,
-          syscall: "applyPatch",
-        });
-      }
-      while (origCursor < targetIdx) {
-        out.push(origLines[origCursor++]!);
-      }
-      for (const hLine of hunk.body) {
-        const tag = hLine[0];
-        const body = hLine.slice(1);
-        if (tag === " ") {
-          if (origCursor >= origLines.length || origLines[origCursor] !== body) {
-            throw new PosixError(
-              "EAGAIN",
-              `patch context mismatch at line ${origCursor + 1}: expected '${body}', found '${origLines[origCursor] ?? "<EOF>"}'`,
-              { path: norm, syscall: "applyPatch" },
-            );
-          }
-          out.push(origLines[origCursor++]!);
-        } else if (tag === "-") {
-          if (origCursor >= origLines.length || origLines[origCursor] !== body) {
-            throw new PosixError(
-              "EAGAIN",
-              `patch delete mismatch at line ${origCursor + 1}: expected '${body}', found '${origLines[origCursor] ?? "<EOF>"}'`,
-              { path: norm, syscall: "applyPatch" },
-            );
-          }
-          origCursor++;
-          removed++;
-        } else if (tag === "+") {
-          out.push(body);
-          added++;
-        }
-      }
-    }
-    while (origCursor < origLines.length) {
-      out.push(origLines[origCursor++]!);
-    }
-
+    const applied = applyUnifiedDiff(original, unifiedDiff, norm);
     return {
       ok: true,
       path: norm,
       branch,
-      hunksApplied: hunks.length,
-      added,
-      removed,
+      hunksApplied: applied.hunksApplied,
+      added: applied.added,
+      removed: applied.removed,
       unified: unifiedDiff,
-      previewContent: out.join("\n"),
+      previewContent: applied.content,
     };
   }
 
-  /** Atomically apply a verified unified diff patch with optimistic version check and optional idempotency key. */
+  /**
+   * Apply a verified unified diff. The patch is checked against the exact bytes it replaces,
+   * inside the one read-modify-write path, so a write that lands meanwhile is never overwritten:
+   * the hunks no longer match (EAGAIN), or `expectedVersion` no longer holds (EAGAIN).
+   */
   async applyPatch(
     rawPath: string,
     unifiedDiff: string,
@@ -4303,22 +4225,23 @@ export class LinuxVfsEngine {
   ): Promise<{ stat: Stat; hunksApplied: number; added: number; removed: number }> {
     const branch = this.branchOf(opts);
     const norm = normalizePath(rawPath);
-    let preview: { hunksApplied: number; added: number; removed: number } | undefined;
+    let applied: AppliedPatch | undefined;
     return this.once(
       opts,
       { name: "applyPatch", branch, path: norm, request: [unifiedDiff, opts?.expectedVersion] },
-      async (claim) => {
-        const st = this.stat(norm, { branch, actor: opts?.actor });
-        const p = await this.previewPatch(norm, unifiedDiff, { branch, actor: opts?.actor });
-        preview = p;
-        return this.commitWrite(
+      (claim) =>
+        this.updateFile(
           norm,
-          UTF8_ENC.encode(p.previewContent),
-          { ...opts, branch, expectedVersion: opts?.expectedVersion ?? st.version, idempotencyKey: undefined, xattrs: undefined },
+          "applyPatch",
+          opts,
+          { retry: false, allowMissing: false },
+          (bytes) => {
+            applied = applyUnifiedDiff(UTF8_DEC.decode(bytes!), unifiedDiff, norm);
+            return applied.content;
+          },
           claim,
-        );
-      },
-      (stat) => ({ stat, hunksApplied: preview!.hunksApplied, added: preview!.added, removed: preview!.removed }),
+        ),
+      (stat) => ({ stat, hunksApplied: applied!.hunksApplied, added: applied!.added, removed: applied!.removed }),
     );
   }
 
@@ -4397,42 +4320,53 @@ export class LinuxVfsEngine {
     const norm = normalizePath(rawPath);
     assertAccess(actor, "write", { path: norm, branch: branchName, syscall: "restoreVersion" });
 
-    const branch = this.getBranch(branchName);
-    const chain = this.branchChain(branch);
-    const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "restoreVersion" });
-    if (!isFile(target.inode.mode)) {
-      throw new PosixError("EISDIR", "restoreVersion requires a regular file", { path: norm, syscall: "restoreVersion" });
-    }
+    return this.once(
+      opts,
+      { name: "restoreVersion", branch: branchName, path: norm, request: [version, opts?.expectedVersion] },
+      async (claim) => {
+        const chain = this.branchChain(this.getBranch(branchName));
+        const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "restoreVersion" });
+        if (!isFile(target.inode.mode)) {
+          throw new PosixError("EISDIR", "restoreVersion requires a regular file", { path: norm, syscall: "restoreVersion" });
+        }
 
-    let historical: InodeRow | null = null;
-    for (const s of chain) {
-      const row = this.sql.first<InodeRow>(
-        "SELECT * FROM inode_revs WHERE branch_id = ? AND ino = ? AND version = ? AND seq <= ? AND deleted = 0 ORDER BY seq DESC LIMIT 1",
-        s.branchId,
-        target.ino,
-        version,
-        s.maxSeq,
-      );
-      if (row) {
-        historical = row;
-        break;
-      }
-    }
-    if (!historical) {
-      throw new PosixError("ENOENT", `version ${version} not found for '${norm}'`, {
-        path: norm,
-        syscall: "restoreVersion",
-      });
-    }
+        let historical: InodeRow | null = null;
+        for (const s of chain) {
+          const row = this.sql.first<InodeRow>(
+            "SELECT * FROM inode_revs WHERE branch_id = ? AND ino = ? AND version = ? AND seq <= ? AND deleted = 0 ORDER BY seq DESC LIMIT 1",
+            s.branchId,
+            target.ino,
+            version,
+            s.maxSeq,
+          );
+          if (row) {
+            historical = row;
+            break;
+          }
+        }
+        if (!historical) {
+          throw new PosixError("ENOENT", `version ${version} not found for '${norm}'`, {
+            path: norm,
+            syscall: "restoreVersion",
+          });
+        }
 
-    const bytes = await this.materializeInode(historical);
-    const nextStat = await this.writeFile(norm, bytes, {
-      ...opts,
-      branch: branchName,
-      expectedVersion: opts?.expectedVersion ?? target.inode.version,
-    });
-    this.audit(actor, branchName, "restore_version", norm, `v${version} -> v${nextStat.version}`);
-    return { stat: nextStat, restoredFromVersion: version };
+        const bytes = await this.materializeInode(historical);
+        // Pinned to the version the history was read against: if the file changed meanwhile,
+        // the restore would land on content the caller has not seen, so fail instead.
+        const nextStat = await this.updateFile(
+          norm,
+          "restoreVersion",
+          { ...opts, branch: branchName, actor, expectedVersion: opts?.expectedVersion ?? target.inode.version },
+          { retry: false, allowMissing: false },
+          () => bytes,
+          claim,
+        );
+        this.audit(actor, branchName, "restore_version", norm, `v${version} -> v${nextStat.version}`);
+        return nextStat;
+      },
+      (stat) => ({ stat, restoredFromVersion: version }),
+    );
   }
 
   /** Reversible deletion: unlink dentry while preserving inode + CAS blobs in `trash_entries`. */
