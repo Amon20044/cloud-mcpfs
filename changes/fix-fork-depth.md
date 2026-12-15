@@ -1,0 +1,2 @@
+**Fixed:** A branch more than 128 forks deep no longer loses its oldest ancestors (and its root directory). The ancestry line is read in one recursive query and is never cut short; a broken line (parent cycle or missing parent) fails with `EIO`.
+**Added:** `maxForkDepth` config and `MAX_FORK_DEPTH` env (default 256). A fork past the limit fails with the new `EMLINK` error instead of creating a branch that reads wrong. Lowering the limit later keeps existing deeper branches readable.

@@ -111,6 +111,7 @@ Every operational parameter is configurable via `VfsOptions.config` (library) or
 | `tenantId` | `DEFAULT_TENANT` | `"default"` | Tenant dedup isolation scope |
 | `blobKeyPrefix` | `BLOB_KEY_PREFIX` | `"tenants"` | R2/S3 object key prefix |
 | `blobScope` | `BLOB_SCOPE` | `"workspace"` | `workspace`: chunks per workspace, gc deletes its own. `tenant`: chunks shared by a tenant's workspaces, gc never deletes objects |
+| `maxForkDepth` | `MAX_FORK_DEPTH` | `256` | Most forks in one ancestry line; a deeper fork fails with `EMLINK` |
 | `inlineThresholdBytes` | `INLINE_THRESHOLD_BYTES` | `16384` | Inline SQLite vs FastCDC R2 cutoff |
 | `cdcMinSize` / `cdcAvgSize` / `cdcMaxSize` | `CDC_MIN_BYTES` / `CDC_AVG_BYTES` / `CDC_MAX_BYTES` | `32K` / `64K` / `256K` | FastCDC chunk bounds |
 | `hotCacheMaxBytes` | `HOT_CACHE_BYTES` | `8388608` | In-isolate LRU cache budget |
