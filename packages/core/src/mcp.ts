@@ -789,11 +789,96 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
 ];
 
+/** JSON-RPC 2.0 error codes used before a request reaches a method. */
+export const JSONRPC_PARSE_ERROR = -32700;
+export const JSONRPC_INVALID_REQUEST = -32600;
+export const JSONRPC_INVALID_PARAMS = -32602;
+
+type JsonRpcId = string | number | null;
+
+function rpcError(id: JsonRpcId, code: number, message: string): JsonRpcResponse {
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+/** The response for a body that is not valid JSON. Transports send it as is. */
+export function jsonRpcParseError(detail?: string): JsonRpcResponse {
+  return rpcError(null, JSONRPC_PARSE_ERROR, detail ? `Parse error: ${detail}` : "Parse error");
+}
+
+function isValidId(v: unknown): v is JsonRpcId {
+  return v === null || typeof v === "string" || (typeof v === "number" && Number.isFinite(v));
+}
+
+/**
+ * Checks one JSON-RPC 2.0 request object. Returns the error response to send when it
+ * is malformed, or null when it can be dispatched. The id is echoed back when it is a
+ * valid id, as the spec asks, and is null otherwise.
+ */
+function invalidRequest(msg: unknown): JsonRpcResponse | null {
+  if (typeof msg !== "object" || msg === null || Array.isArray(msg)) {
+    return rpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request: expected a JSON-RPC 2.0 request object");
+  }
+  const m = msg as Record<string, unknown>;
+  const id = "id" in m && isValidId(m.id) ? m.id : null;
+  if ("id" in m && !isValidId(m.id)) {
+    return rpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request: id must be a string, a number or null");
+  }
+  if (m.jsonrpc !== "2.0") {
+    return rpcError(id, JSONRPC_INVALID_REQUEST, 'Invalid Request: jsonrpc must be "2.0"');
+  }
+  if (typeof m.method !== "string" || m.method.length === 0) {
+    return rpcError(id, JSONRPC_INVALID_REQUEST, "Invalid Request: method must be a non-empty string");
+  }
+  if ("params" in m && m.params !== undefined) {
+    if (typeof m.params !== "object" || m.params === null) {
+      return rpcError(id, JSONRPC_INVALID_REQUEST, "Invalid Request: params must be an object or an array");
+    }
+    if (Array.isArray(m.params)) {
+      return rpcError(id, JSONRPC_INVALID_PARAMS, "Invalid params: MCP methods take named params (an object)");
+    }
+  }
+  return null;
+}
+
+/**
+ * Handles one parsed JSON-RPC 2.0 message as it came off the wire: a single request,
+ * a notification, or a batch. Never throws for a malformed message; it answers with
+ * the JSON-RPC error instead, so one bad body cannot take a server down.
+ *
+ * Returns what to send back: a response, an array of responses for a batch, or null
+ * when nothing should be sent (a notification, or a batch of only notifications).
+ * Transports parse the body themselves and send `jsonRpcParseError()` when that fails.
+ */
+export async function handleMcpMessage(
+  vfs: LinuxVfsEngine,
+  body: unknown,
+  actor?: ActorContext,
+): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
+  const one = async (msg: unknown): Promise<JsonRpcResponse | null> => {
+    const bad = invalidRequest(msg);
+    if (bad) return bad;
+    const req = msg as JsonRpcRequest & Record<string, unknown>;
+    const isNotification = !("id" in req);
+    const res = await handleMcpRequest(vfs, req, actor);
+    return isNotification ? null : res;
+  };
+  if (Array.isArray(body)) {
+    if (body.length === 0) return rpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request: empty batch");
+    const out = (await Promise.all(body.map(one))).filter((r): r is JsonRpcResponse => r !== null);
+    return out.length > 0 ? out : null;
+  }
+  return one(body);
+}
+
 export async function handleMcpRequest(
   vfs: LinuxVfsEngine,
   req: JsonRpcRequest,
   actor?: ActorContext,
 ): Promise<JsonRpcResponse> {
+  // Called directly by embedders with whatever they parsed, so check the shape here
+  // too: a null or non-object request is answered, never thrown.
+  const bad = invalidRequest(req);
+  if (bad) return bad;
   const id = req.id ?? null;
 
   try {

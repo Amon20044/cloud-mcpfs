@@ -1,43 +1,10 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { existsSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { CLI, startServe as start } from "./support/cli.ts";
 
 // ISS-07, end to end against the built CLI (`pnpm build` first; `pnpm check` does that).
-const CLI = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 const WRITER = "sk_writer_0123456789";
 const VIEWER = "sk_viewer_0123456789";
-
-const running: { child: ChildProcess; dir: string }[] = [];
-afterEach(() => {
-  for (const r of running.splice(0)) {
-    r.child.kill();
-    rmSync(r.dir, { recursive: true, force: true });
-  }
-});
-
-function start(env: Record<string, string>) {
-  const dir = mkdtempSync(join(tmpdir(), "mcpfs-serve-"));
-  const port = String(20_000 + Math.floor(Math.random() * 20_000));
-  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "serve", "--port", port], {
-    cwd: dir,
-    env: { PATH: process.env.PATH ?? "", MCPFS_SQLITE_PATH: join(dir, "ws.db"), MCPFS_BLOBS_DIR: join(dir, "blobs"), ...env },
-  });
-  running.push({ child, dir });
-  let stderr = "";
-  child.stderr.on("data", (d) => (stderr += String(d)));
-  const exited = new Promise<number | null>((res) => child.once("exit", (code) => res(code)));
-  // Rejects only if awaited: a test that expects the process to exit doesn't await it.
-  const ready = () =>
-    new Promise<void>((res, rej) => {
-      if (stderr.includes("listening")) return res();
-      child.stderr.on("data", () => stderr.includes("listening") && res());
-      void exited.then(() => rej(new Error(stderr)));
-    });
-  return { url: `http://127.0.0.1:${port}`, ready, exited, stderr: () => stderr };
-}
 
 async function rpc(url: string, key: string | null, method: string, args: Record<string, unknown>) {
   const res = await fetch(`${url}/mcp`, {

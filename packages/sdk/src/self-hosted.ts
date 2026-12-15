@@ -5,6 +5,7 @@ import {
   AgentMemory,
   envNum,
   parseBlobScope,
+  handleMcpMessage,
   handleMcpRequest,
   LinuxVfsEngine,
   LocalSqliteFtsAdapter,
@@ -108,6 +109,12 @@ export interface SelfHostedMcpfs {
   readonly sqlitePath: string;
   createSession(opts?: { cwd?: string; branch?: string; actor?: ActorContext }): SessionNavigator;
   handleMcp(req: JsonRpcRequest, actor?: ActorContext): Promise<JsonRpcResponse>;
+  /**
+   * Handle a parsed JSON-RPC body as it came off the wire (request, notification or
+   * batch). Answers malformed input with a JSON-RPC error instead of throwing; returns
+   * null when nothing should be sent back.
+   */
+  handleMcpMessage(body: unknown, actor?: ActorContext): Promise<JsonRpcResponse | JsonRpcResponse[] | null>;
   openAI(opts?: ToolAdapterOptions): ReturnType<typeof toOpenAITools>;
   anthropic(opts?: ToolAdapterOptions): ReturnType<typeof toAnthropicTools>;
   vercelAI(opts?: ToolAdapterOptions): ReturnType<typeof toVercelAITools>;
@@ -218,6 +225,7 @@ export function createSelfHostedMcpfs(opts: SelfHostedMcpfsOptions = {}): SelfHo
     sqlitePath,
     createSession: (sOpts) => new SessionNavigator(vfs, sOpts),
     handleMcp: (req, actor) => handleMcpRequest(vfs, req, actor),
+    handleMcpMessage: (body, actor) => handleMcpMessage(vfs, body, actor),
     openAI: (aOpts) => toOpenAITools(vfs, aOpts),
     anthropic: (aOpts) => toAnthropicTools(vfs, aOpts),
     vercelAI: (aOpts) => toVercelAITools(vfs, aOpts),
@@ -226,7 +234,7 @@ export function createSelfHostedMcpfs(opts: SelfHostedMcpfsOptions = {}): SelfHo
   };
 }
 
-export { handleMcpRequest } from "@mcpfs/core";
+export { handleMcpMessage, handleMcpRequest, jsonRpcParseError } from "@mcpfs/core";
 
 /** API key helpers for servers built on the self-hosted drive (used by `mcpfs serve`). */
 export { ApiKeyAuthenticator, apiKeysFromEnv, checkServerAuth, parseApiKeys, type ApiKeyEntry } from "@mcpfs/core";
