@@ -41,7 +41,7 @@
       "feature": "mcpIsError",
       "title": "MCP tool failures sent as JSON-RPC errors, not isError results"
     },
-    "ISS-27": {
+    "ISS-28": {
       "status": "open",
       "feature": "mcpEnvelope",
       "title": "handleMcpRequest throws on non-object requests; one POST of null stops mcpfs serve"

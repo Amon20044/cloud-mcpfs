@@ -74,7 +74,7 @@ export interface Features {
   concurrentAppend: boolean;
   /** MCP tool failures must come back as isError results (ISS-16). */
   mcpIsError: boolean;
-  /** The MCP handler must survive any JSON value as a request (ISS-27). */
+  /** The MCP handler must survive any JSON value as a request (ISS-28). */
   mcpEnvelope: boolean;
 }
 
