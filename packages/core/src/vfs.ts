@@ -410,17 +410,40 @@ export class LinuxVfsEngine {
     return row;
   }
 
-  /** Ordered ancestor slices from tip branch down to root `main`, freezing each parent at `base_seq`. */
+  /**
+   * Ordered ancestor slices from tip branch down to root `main`, freezing each parent at
+   * `base_seq`. One recursive query instead of one query per ancestor. The line is never
+   * cut short: a line that does not end at a root (a parent cycle or a missing parent)
+   * is corruption and fails with EIO.
+   */
   private branchChain(branch: BranchRow, atSeq?: number): BranchSlice[] {
+    // A real line can't be longer than the branch table, so a longer walk is a cycle.
+    // (Not maxForkDepth: lowering that setting must not make existing branches unreadable.)
+    const walkCap = this.sql.first<{ n: number }>("SELECT COUNT(*) AS n FROM branches")!.n;
+    const rows = this.sql.all<{ id: number; parent_id: number | null; base_seq: number; depth: number }>(
+      `WITH RECURSIVE line(id, parent_id, base_seq, depth) AS (
+         SELECT id, parent_id, base_seq, 0 FROM branches WHERE id = ?
+         UNION ALL
+         SELECT b.id, b.parent_id, b.base_seq, line.depth + 1
+         FROM branches b JOIN line ON b.id = line.parent_id
+         WHERE line.depth < ?
+       )
+       SELECT id, parent_id, base_seq, depth FROM line ORDER BY depth`,
+      branch.id,
+      walkCap,
+    );
+    const last = rows[rows.length - 1];
+    if (!last || last.parent_id !== null) {
+      throw new PosixError(
+        "EIO",
+        `branch '${branch.name}' has a broken ancestry line (a parent cycle or a missing parent)`,
+      );
+    }
     const slices: BranchSlice[] = [];
-    let cur: BranchRow | null = branch;
     let limit = atSeq ?? branch.head_seq;
-    let guard = 0;
-    while (cur && guard++ < 128) {
-      slices.push({ branchId: cur.id, maxSeq: limit });
-      if (cur.parent_id === null) break;
-      limit = cur.base_seq;
-      cur = this.getBranchById(cur.parent_id);
+    for (const r of rows) {
+      slices.push({ branchId: r.id, maxSeq: limit });
+      limit = r.base_seq;
     }
     return slices;
   }
@@ -1871,6 +1894,15 @@ export class LinuxVfsEngine {
       const src = this.getBranch(sourceBranch);
       const exists = this.sql.first<BranchRow>("SELECT * FROM branches WHERE name = ?", newBranch);
       if (exists) throw new PosixError("EEXIST", `branch '${newBranch}' already exists`, { syscall: "fork" });
+      // The chain includes main (depth 0), so the new branch's depth is its length.
+      const depth = this.branchChain(src).length;
+      if (depth > this.config.maxForkDepth) {
+        throw new PosixError(
+          "EMLINK",
+          `'${sourceBranch}' is already ${depth - 1} forks deep and maxForkDepth is ${this.config.maxForkDepth}; fork from a shallower branch or raise maxForkDepth`,
+          { syscall: "fork" },
+        );
+      }
 
       const ts = this.now();
       this.sql.run(

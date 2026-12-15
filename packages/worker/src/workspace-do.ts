@@ -29,6 +29,8 @@ export interface WorkerEnv {
   BLOB_KEY_PREFIX?: string;
   /** "workspace" (default) or "tenant"; see McpfsConfig.blobScope. */
   BLOB_SCOPE?: string;
+  /** Most forks in one ancestry line; see McpfsConfig.maxForkDepth. */
+  MAX_FORK_DEPTH?: string;
   INLINE_THRESHOLD_BYTES?: string;
   CDC_MIN_BYTES?: string;
   CDC_AVG_BYTES?: string;
@@ -63,6 +65,7 @@ export class McpfsWorkspace extends DurableObject<WorkerEnv> {
           tenantId,
           blobKeyPrefix: this.env.BLOB_KEY_PREFIX || "tenants",
           blobScope: parseBlobScope(this.env.BLOB_SCOPE),
+          maxForkDepth: envNum(this.env.MAX_FORK_DEPTH, 256),
           inlineThresholdBytes: envNum(this.env.INLINE_THRESHOLD_BYTES, 16 * 1024),
           cdcMinSize: envNum(this.env.CDC_MIN_BYTES, 32 * 1024),
           cdcAvgSize: envNum(this.env.CDC_AVG_BYTES, 64 * 1024),

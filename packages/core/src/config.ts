@@ -28,6 +28,12 @@ export interface McpfsConfig {
    *   shared objects in this mode; it only unregisters them locally.
    */
   blobScope: BlobScope;
+  /**
+   * Most forks allowed in one ancestry line (main counts as 0). Every read walks the
+   * line, so deeper chains read slower; a fork past the limit fails with EMLINK
+   * instead of silently cutting the line short.
+   */
+  maxForkDepth: number;
   inlineThresholdBytes: number;
   cdcMinSize: number;
   cdcAvgSize: number;
@@ -62,6 +68,7 @@ export const DEFAULT_MCPFS_CONFIG: McpfsConfig = {
   tenantId: "default",
   blobKeyPrefix: "tenants",
   blobScope: "workspace",
+  maxForkDepth: 256,
   inlineThresholdBytes: INLINE_THRESHOLD_BYTES,
   cdcMinSize: CDC_MIN_SIZE,
   cdcAvgSize: CDC_AVG_SIZE,
@@ -84,6 +91,7 @@ export function resolveMcpfsConfig(overrides?: PartialMcpfsConfig): McpfsConfig 
     tenantId: overrides?.tenantId ?? DEFAULT_MCPFS_CONFIG.tenantId,
     blobKeyPrefix: overrides?.blobKeyPrefix ?? DEFAULT_MCPFS_CONFIG.blobKeyPrefix,
     blobScope: parseBlobScope(overrides?.blobScope),
+    maxForkDepth: positiveInt("maxForkDepth", overrides?.maxForkDepth ?? DEFAULT_MCPFS_CONFIG.maxForkDepth),
     inlineThresholdBytes: overrides?.inlineThresholdBytes ?? DEFAULT_MCPFS_CONFIG.inlineThresholdBytes,
     cdcMinSize: overrides?.cdcMinSize ?? DEFAULT_MCPFS_CONFIG.cdcMinSize,
     cdcAvgSize: overrides?.cdcAvgSize ?? DEFAULT_MCPFS_CONFIG.cdcAvgSize,
@@ -118,4 +126,9 @@ export function parseBlobScope(val: string | undefined): BlobScope {
   if (val === undefined || val === "") return DEFAULT_MCPFS_CONFIG.blobScope;
   if (val === "workspace" || val === "tenant") return val;
   throw new RangeError(`blobScope must be "workspace" or "tenant", got '${val}'`);
+}
+
+function positiveInt(name: string, n: number): number {
+  if (!Number.isInteger(n) || n < 1) throw new RangeError(`${name} must be a positive integer, got ${n}`);
+  return n;
 }

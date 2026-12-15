@@ -197,6 +197,7 @@ export function createSelfHostedMcpfs(opts: SelfHostedMcpfsOptions = {}): SelfHo
       tenantId,
       blobKeyPrefix: env.BLOB_KEY_PREFIX ?? "tenants",
       blobScope: parseBlobScope(env.BLOB_SCOPE),
+      maxForkDepth: envNum(env.MAX_FORK_DEPTH, 256),
       inlineThresholdBytes: envNum(env.INLINE_THRESHOLD_BYTES, 16 * 1024),
       cdcMinSize: envNum(env.CDC_MIN_BYTES, 32 * 1024),
       cdcAvgSize: envNum(env.CDC_AVG_BYTES, 64 * 1024),

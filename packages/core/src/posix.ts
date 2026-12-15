@@ -76,7 +76,8 @@ export type PosixCode =
   | "EXDEV"
   | "ENAMETOOLONG"
   | "ENOSPC"
-  | "EROFS";
+  | "EROFS"
+  | "EMLINK";
 
 export const POSIX_ERRNO: Record<PosixCode, number> = {
   ENOENT: 2,
@@ -91,6 +92,7 @@ export const POSIX_ERRNO: Record<PosixCode, number> = {
   EINVAL: 22,
   ENOSPC: 28,
   EROFS: 30,
+  EMLINK: 31,
   ENAMETOOLONG: 36,
   ENOTEMPTY: 39,
   ELOOP: 40,
@@ -109,6 +111,7 @@ export const POSIX_HTTP_STATUS: Record<PosixCode, number> = {
   EINVAL: 400,
   ENOSPC: 507,
   EROFS: 403,
+  EMLINK: 409,
   ENAMETOOLONG: 400,
   ENOTEMPTY: 409,
   ELOOP: 400,
