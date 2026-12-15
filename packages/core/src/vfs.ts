@@ -50,6 +50,13 @@ interface BranchRow {
   created_by: string;
 }
 
+interface BlobRow {
+  hash: string;
+  size: number;
+  r2_key: string;
+  created_at: number;
+}
+
 interface InodeMarkRow {
   ino: number;
   deleted: number;
@@ -297,6 +304,15 @@ export class LinuxVfsEngine {
   private readonly cache: ChunkLru;
   private readonly onWatch?: (event: WatchEvent) => void;
   private readonly now: () => number;
+  /**
+   * Chunk hashes a write in progress has claimed, with a claim count. gc never deletes a
+   * claimed chunk. Claims are taken synchronously before the write's first await on
+   * storage, so gc either sees the claim or has already removed the chunk's row (and
+   * the write then waits for that delete and uploads the chunk again).
+   */
+  private readonly chunkClaims = new Map<string, number>();
+  /** Object deletes gc has committed to but not finished, by chunk hash. */
+  private readonly pendingChunkDeletes = new Map<string, Promise<void>>();
 
   constructor(opts: VfsOptions) {
     this.workspaceId = opts.workspaceId;
@@ -1344,148 +1360,154 @@ export class LinuxVfsEngine {
 
     let contentHash: string;
     let chunkRecords: { ord: number; hash: string; offset: number; length: number; r2Key: string }[] = [];
-
-    if (isInline) {
-      contentHash = await sha256Hex(data);
-    } else {
-      const cdc = await chunkAndHash(data, {
-        minSize: this.config.cdcMinSize,
-        avgSize: this.config.cdcAvgSize,
-        maxSize: this.config.cdcMaxSize,
-      });
-      contentHash = cdc.contentHash;
-      // Check which chunks are already present in tenant CAS -> upload only missing chunks!
-      const missing = cdc.chunks.filter((c) => {
-        const hit = this.sql.first<{ hash: string }>("SELECT hash FROM blobs WHERE hash = ?", c.hash);
-        return !hit;
-      });
-      // Deduplicate within the same file too (e.g. repeated zero blocks)
-      const uniqueMissing = new Map<string, Uint8Array>();
-      for (const c of missing) {
-        if (!uniqueMissing.has(c.hash)) uniqueMissing.set(c.hash, c.data);
-      }
-      await Promise.all(
-        [...uniqueMissing.entries()].map(async ([hash, bytes]) => {
-          const key = this.blobKey(hash);
-          await this.blobs.put(key, bytes, { onlyIfAbsent: true });
-          this.cache.set(hash, new Uint8Array(bytes));
-        }),
-      );
-      chunkRecords = cdc.chunks.map((c, ord) => ({
-        ord,
-        hash: c.hash,
-        offset: c.offset,
-        length: c.length,
-        r2Key: this.blobKey(c.hash),
-      }));
-    }
-
+    let releaseClaims: () => void = () => {};
+    let stat: Stat;
     let finalSeq = 0;
     let isCreate = false;
-
-    const stat = this.sql.transaction(() => {
-      const branch = this.getBranch(branchName);
-      this.checkWriteLock(branch.id, norm, actor);
-      if (opts?.createParents) this.ensureParentsInTx(branch.id, dirname(norm), actor);
-
-      const chain = this.branchChain(this.getBranchById(branch.id));
-      const parent = this.resolveAt(chain, dirname(norm), { followLastSymlink: true, syscall: "write" });
-      if (!isDir(parent.inode.mode)) {
-        throw new PosixError("ENOTDIR", "not a directory", { path: dirname(norm), syscall: "write" });
-      }
-      const name = basename(norm);
-      const existingIno = this.readDentryAt(chain, parent.ino, name);
-      let targetIno: number;
-      let prevInode: InodeRow | null = null;
-
-      if (existingIno !== null) {
-        const resolvedTarget = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "write" });
-        if (isDir(resolvedTarget.inode.mode)) {
-          throw new PosixError("EISDIR", "illegal operation on a directory", { path: norm, syscall: "write" });
-        }
-        prevInode = resolvedTarget.inode;
-        targetIno = resolvedTarget.ino;
+    try {
+      if (isInline) {
+        contentHash = await sha256Hex(data);
       } else {
-        isCreate = true;
-        targetIno = this.nextIno();
-      }
-
-      if (opts?.expectedVersion !== undefined) {
-        const curVer = prevInode?.version ?? 0;
-        if (curVer !== opts.expectedVersion) {
-          throw new PosixError(
-            "EAGAIN",
-            `version conflict: expected ${opts.expectedVersion}, actual ${curVer}`,
-            { path: norm, syscall: "write" },
-          );
+        const cdc = await chunkAndHash(data, {
+          minSize: this.config.cdcMinSize,
+          avgSize: this.config.cdcAvgSize,
+          maxSize: this.config.cdcMaxSize,
+        });
+        contentHash = cdc.contentHash;
+        // Claim every chunk before touching storage so a concurrent gc cannot delete one
+        // this write is about to reference (see chunkClaims).
+        releaseClaims = this.claimChunks(cdc.chunks.map((c) => c.hash));
+        await this.awaitPendingChunkDeletes(cdc.chunks.map((c) => c.hash));
+        // Upload only chunks the registry does not already hold (deduplicated within the file too).
+        const uniqueMissing = new Map<string, Uint8Array>();
+        for (const c of cdc.chunks) {
+          if (uniqueMissing.has(c.hash)) continue;
+          const hit = this.sql.first<{ hash: string }>("SELECT hash FROM blobs WHERE hash = ?", c.hash);
+          if (!hit) uniqueMissing.set(c.hash, c.data);
         }
+        await Promise.all(
+          [...uniqueMissing.entries()].map(async ([hash, bytes]) => {
+            const key = this.blobKey(hash);
+            await this.blobs.put(key, bytes, { onlyIfAbsent: true });
+            this.cache.set(hash, new Uint8Array(bytes));
+          }),
+        );
+        chunkRecords = cdc.chunks.map((c, ord) => ({
+          ord,
+          hash: c.hash,
+          offset: c.offset,
+          length: c.length,
+          r2Key: this.blobKey(c.hash),
+        }));
       }
 
-      const ts = this.now();
-      const seq = this.nextSeq();
-      finalSeq = seq;
+      stat = this.sql.transaction(() => {
+        const branch = this.getBranch(branchName);
+        this.checkWriteLock(branch.id, norm, actor);
+        if (opts?.createParents) this.ensureParentsInTx(branch.id, dirname(norm), actor);
 
-      // Register newly uploaded blobs & manifest inside the same atomic SQLite transaction
-      if (!isInline) {
-        for (const c of chunkRecords) {
-          this.sql.run(
-            "INSERT OR IGNORE INTO blobs (hash, size, r2_key, created_at) VALUES (?, ?, ?, ?)",
-            c.hash,
-            c.length,
-            c.r2Key,
-            ts,
-          );
-          this.sql.run(
-            `INSERT OR IGNORE INTO file_manifests (content_hash, ord, chunk_hash, offset_bytes, length_bytes)
-             VALUES (?, ?, ?, ?, ?)`,
-            contentHash,
-            c.ord,
-            c.hash,
-            c.offset,
-            c.length,
-          );
+        const chain = this.branchChain(this.getBranchById(branch.id));
+        const parent = this.resolveAt(chain, dirname(norm), { followLastSymlink: true, syscall: "write" });
+        if (!isDir(parent.inode.mode)) {
+          throw new PosixError("ENOTDIR", "not a directory", { path: dirname(norm), syscall: "write" });
         }
-      }
+        const name = basename(norm);
+        const existingIno = this.readDentryAt(chain, parent.ino, name);
+        let targetIno: number;
+        let prevInode: InodeRow | null = null;
 
-      const mode = prevInode
-        ? prevInode.mode
-        : ((opts?.mode ?? 0o644) & 0o7777) | (DEFAULT_FILE_MODE & S_IFMT);
+        if (existingIno !== null) {
+          const resolvedTarget = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "write" });
+          if (isDir(resolvedTarget.inode.mode)) {
+            throw new PosixError("EISDIR", "illegal operation on a directory", { path: norm, syscall: "write" });
+          }
+          prevInode = resolvedTarget.inode;
+          targetIno = resolvedTarget.ino;
+        } else {
+          isCreate = true;
+          targetIno = this.nextIno();
+        }
 
-      const nextRow: Omit<InodeRow, "branch_id" | "seq"> = {
-        ino: targetIno,
-        deleted: 0,
-        mode,
-        uid: prevInode?.uid ?? actor.uid ?? 0,
-        gid: prevInode?.gid ?? actor.gid ?? 0,
-        size: data.byteLength,
-        nlink: prevInode?.nlink ?? 1,
-        version: (prevInode?.version ?? 0) + 1,
-        content_hash: contentHash,
-        storage: isInline ? "inline" : "cas",
-        inline_data: isInline ? new Uint8Array(data) : null,
-        symlink_tgt: null,
-        chunk_count: isInline ? 0 : chunkRecords.length,
-        atime_ms: ts,
-        mtime_ms: ts,
-        ctime_ms: ts,
-      };
+        if (opts?.expectedVersion !== undefined) {
+          const curVer = prevInode?.version ?? 0;
+          if (curVer !== opts.expectedVersion) {
+            throw new PosixError(
+              "EAGAIN",
+              `version conflict: expected ${opts.expectedVersion}, actual ${curVer}`,
+              { path: norm, syscall: "write" },
+            );
+          }
+        }
 
-      this.writeInodeRev(branch.id, seq, nextRow);
-      if (isCreate) {
-        this.writeDentryRev(branch.id, parent.ino, name, seq, targetIno, 0);
-        this.writeInodeRev(branch.id, seq, {
-          ...parent.inode,
+        const ts = this.now();
+        const seq = this.nextSeq();
+        finalSeq = seq;
+
+        // Register newly uploaded blobs & manifest inside the same atomic SQLite transaction
+        if (!isInline) {
+          for (const c of chunkRecords) {
+            this.sql.run(
+              "INSERT OR IGNORE INTO blobs (hash, size, r2_key, created_at) VALUES (?, ?, ?, ?)",
+              c.hash,
+              c.length,
+              c.r2Key,
+              ts,
+            );
+            this.sql.run(
+              `INSERT OR IGNORE INTO file_manifests (content_hash, ord, chunk_hash, offset_bytes, length_bytes)
+               VALUES (?, ?, ?, ?, ?)`,
+              contentHash,
+              c.ord,
+              c.hash,
+              c.offset,
+              c.length,
+            );
+          }
+        }
+
+        const mode = prevInode
+          ? prevInode.mode
+          : ((opts?.mode ?? 0o644) & 0o7777) | (DEFAULT_FILE_MODE & S_IFMT);
+
+        const nextRow: Omit<InodeRow, "branch_id" | "seq"> = {
+          ino: targetIno,
+          deleted: 0,
+          mode,
+          uid: prevInode?.uid ?? actor.uid ?? 0,
+          gid: prevInode?.gid ?? actor.gid ?? 0,
+          size: data.byteLength,
+          nlink: prevInode?.nlink ?? 1,
+          version: (prevInode?.version ?? 0) + 1,
+          content_hash: contentHash,
+          storage: isInline ? "inline" : "cas",
+          inline_data: isInline ? new Uint8Array(data) : null,
+          symlink_tgt: null,
+          chunk_count: isInline ? 0 : chunkRecords.length,
+          atime_ms: ts,
           mtime_ms: ts,
           ctime_ms: ts,
-          version: parent.inode.version + 1,
-        });
-      }
-      this.bumpHeadSeq(branch.id, seq);
-      this.audit(actor, branchName, "write", norm, `${data.byteLength}B (${isInline ? "inline" : `${chunkRecords.length} chunks`})`);
-      const outStat = this.toStat({ ...nextRow, branch_id: branch.id, seq });
-      this.saveIdempotency(opts?.idempotencyKey, "writeFile", branchName, norm, outStat);
-      return outStat;
-    });
+        };
+
+        this.writeInodeRev(branch.id, seq, nextRow);
+        if (isCreate) {
+          this.writeDentryRev(branch.id, parent.ino, name, seq, targetIno, 0);
+          this.writeInodeRev(branch.id, seq, {
+            ...parent.inode,
+            mtime_ms: ts,
+            ctime_ms: ts,
+            version: parent.inode.version + 1,
+          });
+        }
+        this.bumpHeadSeq(branch.id, seq);
+        this.audit(actor, branchName, "write", norm, `${data.byteLength}B (${isInline ? "inline" : `${chunkRecords.length} chunks`})`);
+        const outStat = this.toStat({ ...nextRow, branch_id: branch.id, seq });
+        this.saveIdempotency(opts?.idempotencyKey, "writeFile", branchName, norm, outStat);
+        return outStat;
+      });
+
+    } finally {
+      releaseClaims();
+    }
 
     this.emitWatch(finalSeq, branchName, isCreate ? "CREATE" : "MODIFY", norm, actor);
     // Best-effort sync to optional D1/SQLite FTS5 search index for UTF-8 text files
@@ -2384,6 +2406,32 @@ export class LinuxVfsEngine {
     return live;
   }
 
+  /** Claim chunk hashes for a write in progress; returns the release function. */
+  private claimChunks(hashes: readonly string[]): () => void {
+    const unique = [...new Set(hashes)];
+    for (const h of unique) this.chunkClaims.set(h, (this.chunkClaims.get(h) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const h of unique) {
+        const n = (this.chunkClaims.get(h) ?? 1) - 1;
+        if (n <= 0) this.chunkClaims.delete(h);
+        else this.chunkClaims.set(h, n);
+      }
+    };
+  }
+
+  /** Wait for any object delete gc already started for these chunks, so a re-upload lands after it. */
+  private async awaitPendingChunkDeletes(hashes: readonly string[]): Promise<void> {
+    const waits: Promise<void>[] = [];
+    for (const h of new Set(hashes)) {
+      const p = this.pendingChunkDeletes.get(h);
+      if (p) waits.push(p.catch(() => {}));
+    }
+    if (waits.length > 0) await Promise.all(waits);
+  }
+
   /**
    * Deferred mark-and-sweep garbage collector.
    * Marks all R2 CAS blobs reachable from every live branch head and every named snapshot,
@@ -2395,55 +2443,96 @@ export class LinuxVfsEngine {
     const graceMs = opts?.gracePeriodMs ?? this.config.defaultGcGraceMs;
     const cutoff = this.now() - graceMs;
 
-    const liveContentHashes = this.liveContentHashes();
+    // Mark and unregister in one synchronous transaction: no write can commit between
+    // deciding a chunk is garbage and removing its registry row, and rows go before
+    // objects ("unreference before delete", docs/ENGINEERING.md).
+    const plan = this.sql.transaction(() => {
+      const liveContentHashes = this.liveContentHashes();
+      const liveChunks = new Set<string>();
+      for (const batch of batches([...liveContentHashes], SQL_MAX_PARAMS)) {
+        const rows = this.sql.all<{ chunk_hash: string }>(
+          `SELECT DISTINCT chunk_hash FROM file_manifests WHERE content_hash IN (${batch.map(() => "?").join(", ")})`,
+          ...batch,
+        );
+        for (const r of rows) liveChunks.add(r.chunk_hash);
+      }
 
-    const liveChunks = new Set<string>();
-    for (const batch of batches([...liveContentHashes], SQL_MAX_PARAMS)) {
-      const rows = this.sql.all<{ chunk_hash: string }>(
-        `SELECT DISTINCT chunk_hash FROM file_manifests WHERE content_hash IN (${batch.map(() => "?").join(", ")})`,
-        ...batch,
+      const allBlobs = this.sql.all<BlobRow>("SELECT hash, size, r2_key, created_at FROM blobs");
+      const doomed: BlobRow[] = [];
+      let skippedGraceBlobs = 0;
+      for (const b of allBlobs) {
+        if (liveChunks.has(b.hash)) continue;
+        if (this.chunkClaims.has(b.hash) || this.pendingChunkDeletes.has(b.hash)) continue;
+        if (b.created_at > cutoff) {
+          skippedGraceBlobs++;
+          continue;
+        }
+        doomed.push(b);
+      }
+      for (const b of doomed) this.sql.run("DELETE FROM blobs WHERE hash = ?", b.hash);
+
+      // Manifests of content nothing references any more.
+      const manifestHashes = this.sql.all<{ content_hash: string }>("SELECT DISTINCT content_hash FROM file_manifests");
+      for (const m of manifestHashes) {
+        if (!liveContentHashes.has(m.content_hash)) {
+          this.sql.run("DELETE FROM file_manifests WHERE content_hash = ?", m.content_hash);
+        }
+      }
+      return { scanned: allBlobs.length, liveChunks: liveChunks.size, doomed, skippedGraceBlobs };
+    });
+
+    // Register every delete before the first await, so a write that wants one of these
+    // chunks waits for its delete and then uploads it again.
+    const deletes = plan.doomed.map((b) => {
+      this.cache.delete(b.hash);
+      const p = this.blobs.delete(b.r2_key).then(
+        () => {
+          this.pendingChunkDeletes.delete(b.hash);
+        },
+        (err: unknown) => {
+          this.pendingChunkDeletes.delete(b.hash);
+          // Put the row back so the next gc retries; the object may still exist.
+          this.sql.run(
+            "INSERT OR IGNORE INTO blobs (hash, size, r2_key, created_at) VALUES (?, ?, ?, ?)",
+            b.hash,
+            b.size,
+            b.r2_key,
+            b.created_at,
+          );
+          throw err;
+        },
       );
-      for (const r of rows) liveChunks.add(r.chunk_hash);
-    }
+      this.pendingChunkDeletes.set(b.hash, p);
+      return { b, p };
+    });
 
-    const allBlobs = this.sql.all<{ hash: string; size: number; r2_key: string; created_at: number }>(
-      "SELECT * FROM blobs",
-    );
-
+    const results = await Promise.allSettled(deletes.map((d) => d.p));
     let deletedBlobs = 0;
     let reclaimedBytes = 0;
-    let skippedGraceBlobs = 0;
-
-    for (const b of allBlobs) {
-      if (liveChunks.has(b.hash)) continue;
-      if (b.created_at > cutoff) {
-        skippedGraceBlobs++;
-        continue;
+    let firstError: unknown = null;
+    results.forEach((r, i) => {
+      if (r.status === "fulfilled") {
+        deletedBlobs++;
+        reclaimedBytes += deletes[i]!.b.size;
+      } else if (firstError === null) {
+        firstError = r.reason;
       }
-      await this.blobs.delete(b.r2_key);
-      this.cache.delete(b.hash);
-      this.sql.run("DELETE FROM blobs WHERE hash = ?", b.hash);
-      deletedBlobs++;
-      reclaimedBytes += b.size;
-    }
+    });
 
-    // Also sweep orphan manifests whose content_hash is no longer referenced
-    const allManifestHashes = this.sql.all<{ content_hash: string }>(
-      "SELECT DISTINCT content_hash FROM file_manifests",
+    this.audit(
+      actor,
+      this.config.defaultBranch,
+      "gc",
+      "/",
+      `deleted=${deletedBlobs} reclaimed=${reclaimedBytes}B${firstError ? ` failed=${results.length - deletedBlobs}` : ""}`,
     );
-    for (const m of allManifestHashes) {
-      if (!liveContentHashes.has(m.content_hash)) {
-        this.sql.run("DELETE FROM file_manifests WHERE content_hash = ?", m.content_hash);
-      }
-    }
-
-    this.audit(actor, this.config.defaultBranch, "gc", "/", `deleted=${deletedBlobs} reclaimed=${reclaimedBytes}B`);
+    if (firstError) throw firstError;
     return {
-      scannedBlobs: allBlobs.length,
-      liveBlobs: liveChunks.size,
+      scannedBlobs: plan.scanned,
+      liveBlobs: plan.liveChunks,
       deletedBlobs,
       reclaimedBytes,
-      skippedGraceBlobs,
+      skippedGraceBlobs: plan.skippedGraceBlobs,
     };
   }
 
