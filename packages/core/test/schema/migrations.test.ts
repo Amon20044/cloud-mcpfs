@@ -102,13 +102,13 @@ async function legacyDatabase() {
 describe("schema versions and migrations", () => {
   it("creates a new database at the current version with constraints and foreign keys", () => {
     const { vfs, db } = createTestEngine();
-    expect(SCHEMA_VERSION).toBe(2);
-    expect(vfs.schemaMigration).toEqual({ from: 0, to: 2, applied: [], droppedOrphans: {} });
-    expect(schemaVersionOf(new NodeSqliteAdapter(db))).toBe(2);
+    expect(SCHEMA_VERSION).toBe(3);
+    expect(vfs.schemaMigration).toEqual({ from: 0, to: 3, applied: [], droppedOrphans: {} });
+    expect(schemaVersionOf(new NodeSqliteAdapter(db))).toBe(3);
 
     const fk = db.prepare("SELECT \"table\", on_delete FROM pragma_foreign_key_list('inode_revs')").all();
     expect(fk).toEqual([{ table: "branches", on_delete: "CASCADE" }]);
-    expect(indexNames(db)).toEqual(["idx_file_manifests_chunk", "idx_trash_branch"]);
+    expect(indexNames(db)).toEqual(["idx_file_manifests_chunk", "idx_idempotency_keys_branch", "idx_trash_branch"]);
   });
 
   it.each([
@@ -136,8 +136,8 @@ describe("schema versions and migrations", () => {
     const vfs = openEngine(db, blobs);
     expect(vfs.schemaMigration).toEqual({
       from: 1,
-      to: 2,
-      applied: ["0002_constraints_foreign_keys_drop_duplicate_indexes"],
+      to: 3,
+      applied: ["0002_constraints_foreign_keys_drop_duplicate_indexes", "0003_idempotency_request_hash_and_seq"],
       droppedOrphans: { xattrs: 1, trash_entries: 1 },
     });
 
@@ -149,7 +149,7 @@ describe("schema versions and migrations", () => {
     expect(vfs.listTrash().map((t) => t.originalPath)).toEqual(["/tmp/old.txt"]);
 
     expect(tableNames(db).filter((t) => t.endsWith("__v1"))).toEqual([]);
-    expect(indexNames(db)).toEqual(["idx_file_manifests_chunk", "idx_trash_branch"]);
+    expect(indexNames(db)).toEqual(["idx_file_manifests_chunk", "idx_idempotency_keys_branch", "idx_trash_branch"]);
     expect(db.prepare("SELECT on_delete FROM pragma_foreign_key_list('xattrs')").all()).toEqual([{ on_delete: "CASCADE" }]);
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -157,8 +157,11 @@ describe("schema versions and migrations", () => {
     const fresh = vfs.fork("main", "after-upgrade");
     expect(fresh.id).toBeGreaterThan(ghost);
 
+    // Migration 3 gave the idempotency ledger its request hash and commit seq.
+    expect(db.prepare("SELECT request_hash, seq FROM idempotency_keys").all()).toEqual([]);
+
     // Writes keep working on the upgraded schema.
-    await vfs.writeFile("/notes/small.md", "changed after upgrade");
+    await vfs.writeFile("/notes/small.md", "changed after upgrade", { idempotencyKey: "after-upgrade" });
     expect(new TextDecoder().decode(await vfs.readFile("/notes/small.md"))).toBe("changed after upgrade");
   });
 
@@ -185,15 +188,17 @@ describe("schema versions and migrations", () => {
 
   it("refuses a database written by a newer build", () => {
     const { db } = createTestEngine();
-    db.exec("UPDATE workspace_meta SET value = '3' WHERE key = 'schema_version'");
-    expect(() => openEngine(db, new MemoryBlobStore())).toThrow(/schema version 3, newer than this build/);
+    db.exec(`UPDATE workspace_meta SET value = '${SCHEMA_VERSION + 1}' WHERE key = 'schema_version'`);
+    expect(() => openEngine(db, new MemoryBlobStore())).toThrow(
+      new RegExp(`schema version ${SCHEMA_VERSION + 1}, newer than this build`),
+    );
   });
 
   it("runs nothing when the database is already current", async () => {
     const { db, vfs, memoryBlobs } = createTestEngine();
     await vfs.writeFile("/a.txt", "a");
     const again = openEngine(db, memoryBlobs!);
-    expect(again.schemaMigration).toEqual({ from: 2, to: 2, applied: [], droppedOrphans: {} });
+    expect(again.schemaMigration).toEqual({ from: SCHEMA_VERSION, to: SCHEMA_VERSION, applied: [], droppedOrphans: {} });
     expect(new TextDecoder().decode(await again.readFile("/a.txt"))).toBe("a");
   });
 

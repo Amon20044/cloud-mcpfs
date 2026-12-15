@@ -131,15 +131,22 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail      TEXT
 );
 
--- Idempotent mutation replay ledger (prevents duplicate agent retries from re-applying edits)
+-- Idempotent mutation replay ledger (prevents duplicate agent retries from re-applying edits).
+-- A row is written in the same transaction as the write it guards. request_hash fingerprints
+-- the call's arguments, so a key reused for a different request is refused instead of replayed;
+-- seq is the commit the row belongs to, so restoring a snapshot forgets keys made after it.
+-- Both are NULL on rows written before schema version 3.
 CREATE TABLE IF NOT EXISTS idempotency_keys (
-  key         TEXT PRIMARY KEY,
-  op          TEXT NOT NULL,
-  branch      TEXT NOT NULL,
-  path        TEXT NOT NULL,
-  result_json TEXT NOT NULL,
-  created_at  INTEGER NOT NULL
+  key          TEXT PRIMARY KEY,
+  op           TEXT NOT NULL,
+  branch       TEXT NOT NULL,
+  path         TEXT NOT NULL,
+  result_json  TEXT NOT NULL,
+  created_at   INTEGER NOT NULL,
+  request_hash TEXT,
+  seq          INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_branch ON idempotency_keys(branch);
 
 -- Branch-scoped versioned POSIX extended attributes (setfattr / getfattr / listxattr / removexattr)
 CREATE TABLE IF NOT EXISTS xattrs (
