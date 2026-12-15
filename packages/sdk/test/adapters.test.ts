@@ -73,3 +73,25 @@ describe("Framework-agnostic tool-calling adapters (OpenAI, Anthropic, Vercel AI
     expect(cfg.mcpServers.mcpfs!.url).toBe("https://mcpfs.example.com/mcp?workspace=my-agent");
   });
 });
+
+describe("adapters check tool arguments against the advertised schema (ISS-29)", () => {
+  it("a model that sends a wrong type gets an error naming the argument, and nothing runs", async () => {
+    const vfs = makeVfs();
+    const anthropic = toAnthropicTools(vfs);
+    const bad = await anthropic.handleToolUse({ id: "tu_1", name: "fs_write", input: { path: "/x.txt", content: 42 } });
+    expect(bad.is_error).toBe(true);
+    expect(bad.content).toContain("arguments.content must be a string, got 42");
+    expect(() => vfs.stat("/x.txt")).toThrow(/ENOENT/);
+
+    const openai = toOpenAITools(vfs);
+    const frac = await openai.handleToolCall({ id: "c1", function: { name: "fs_audit", arguments: '{"limit":2.5}' } });
+    expect(JSON.parse(frac.content).error).toContain("arguments.limit must be an integer, got 2.5");
+  });
+
+  it("advertised schemas mark counts as integers, so models are told up front", () => {
+    const vfs = makeVfs();
+    const tool = toOpenAITools(vfs).tools.find((t) => t.function.name === "fs_cat")!;
+    const props = tool.function.parameters.properties as Record<string, { type: string; minimum?: number }>;
+    expect(props.startLine).toMatchObject({ type: "integer", minimum: 0 });
+  });
+});

@@ -13,3 +13,4 @@ export * from "./session.ts";
 export * from "./extensions.ts";
 export * from "./vfs.ts";
 export * from "./mcp.ts";
+export * from "./tool-args.ts";

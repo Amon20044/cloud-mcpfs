@@ -37,6 +37,7 @@ import {
   type SearchIndexAdapter,
 } from "./search.ts";
 import { batches, encodeKeySegment, SQL_MAX_PARAMS, type BlobStore, type SqlAdapter } from "./storage.ts";
+import { clampLimit } from "./tool-args.ts";
 
 /* ---------- Internal row shapes ---------- */
 
@@ -2504,7 +2505,7 @@ export class LinuxVfsEngine {
   }
 
   auditLog(opts?: { limit?: number; agent?: string; branch?: string }): AuditEvent[] {
-    const limit = Math.max(1, Math.min(opts?.limit ?? 100, 1000));
+    const limit = clampLimit(opts?.limit, 100, 1000);
     const conds: string[] = [];
     const params: (string | number)[] = [];
     if (opts?.agent) {
@@ -3597,7 +3598,7 @@ export class LinuxVfsEngine {
     const branch = this.getBranch(branchName);
     const chain = this.branchChain(branch);
     const target = this.resolveAt(chain, norm, { followLastSymlink: true, syscall: "listVersions" });
-    const limit = Math.max(1, Math.min(opts?.limit ?? 50, 200));
+    const limit = clampLimit(opts?.limit, 50, 200);
 
     const seenVersions = new Map<number, FileVersionInfo>();
     for (const s of chain) {
@@ -3737,7 +3738,7 @@ export class LinuxVfsEngine {
     assertAccess(actor, "read", { branch: branchName, syscall: "listTrash" });
     const branch = this.getBranch(branchName);
     const chain = this.branchChain(branch);
-    const limit = Math.max(1, Math.min(opts?.limit ?? 100, 500));
+    const limit = clampLimit(opts?.limit, 100, 500);
 
     const rows = this.sql.all<{
       id: string;
