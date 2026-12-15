@@ -1,0 +1,1 @@
+**Fixed:** the randomized stress check expected the old restore rule (refuse when a newer fork exists) and expected search to find text files that truncate had padded with NUL bytes, which search skips as binary like `grep -I`. Both made CI's stress job fail on main; the model now follows the engine.
