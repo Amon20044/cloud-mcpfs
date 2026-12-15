@@ -154,7 +154,6 @@ export class Harness {
   readonly blobs = new MemoryBlobStore();
   readonly vfs: LinuxVfsEngine;
   readonly model: WorkspaceModel;
-  readonly baseSeq = new Map<string, number>();
   /** Files in a second workspace of the same tenant that shares the bucket (ISS-04). */
   neighbour?: { vfs: LinuxVfsEngine; files: Map<string, Uint8Array> };
   private clockMs = 1_700_000_000_000;
@@ -433,6 +432,9 @@ export class Harness {
         const next = new Uint8Array(op.len);
         next.set(old.subarray(0, Math.min(op.len, old.byteLength)));
         fs.write(op.path, next);
+        // Growing a file pads it with NUL bytes, which can turn a text file into one
+        // that search treats as binary, so the expected tokens change too.
+        this.syncTokens();
         await this.checkFile(op.b, op.path);
         return true;
       }
@@ -470,10 +472,9 @@ export class Harness {
           await this.expectError(`fork ${op.from} -> ${op.to} past maxForkDepth`, ["EMLINK"], () => this.vfs.fork(op.from, op.to));
           return true;
         }
-        const info = await call(`fork ${op.from} -> ${op.to}`, () => this.vfs.fork(op.from, op.to));
+        await call(`fork ${op.from} -> ${op.to}`, () => this.vfs.fork(op.from, op.to));
         m.branches.set(op.to, src.clone());
         m.parents.set(op.to, op.from);
-        this.baseSeq.set(op.to, info.baseSeq);
         await this.checkTree(op.to, "/");
         return true;
       }
@@ -488,10 +489,9 @@ export class Harness {
             await this.expectError(`fork ${from} -> ${to} past maxForkDepth`, ["EMLINK"], () => this.vfs.fork(from, to));
             break;
           }
-          const info = await call(`fork ${from} -> ${to} (chain level ${m.forkDepth(from) + 1})`, () => this.vfs.fork(from, to));
+          await call(`fork ${from} -> ${to} (chain level ${m.forkDepth(from) + 1})`, () => this.vfs.fork(from, to));
           m.branches.set(to, fsOf(from)!.clone());
           m.parents.set(to, from);
-          this.baseSeq.set(to, info.baseSeq);
           from = to;
         }
         // Write on the deepest branch, then read everything back through the whole chain.
@@ -522,7 +522,8 @@ export class Harness {
         const snap = m.snapshots.get(op.name);
         if (!snap || !fsOf(snap.branch)) return false;
         // A restore appends one revision that rewinds the branch. Forks taken after the
-        // snapshot don't block it, and every snapshot, older or newer, survives it.
+        // snapshot don't block it, keep their own files, and every snapshot survives it.
+        const forks = [...m.parents].filter(([, parent]) => parent === snap.branch).map(([child]) => child);
         await call(`restore ${op.name}`, () => this.vfs.restore(op.name));
         m.branches.set(snap.branch, snap.fs.clone());
         const listed = new Set(this.vfs.listSnapshots().map((s) => s.name));
@@ -534,6 +535,7 @@ export class Harness {
         for (const [tok, where] of [...this.writtenAt]) if (where.startsWith(`${snap.branch}:`)) this.writtenAt.delete(tok);
         this.syncTokens();
         await this.checkTree(snap.branch, "/");
+        for (const child of forks) if (fsOf(child)) await this.checkTree(child, "/");
         return true;
       }
       case "gc": {
@@ -741,6 +743,8 @@ export class Harness {
     for (const [b, fs] of this.model.branches) {
       for (const p of fs.files()) {
         const d = (fs.get(p) as { data: Uint8Array }).data;
+        // Search skips binary files, like grep -I: a NUL byte in the first 4 KiB.
+        if (d.subarray(0, 4096).includes(0)) continue;
         const head = dec.decode(d.subarray(0, 40));
         const m = /^(tok[0-9a-z]+x[0-9a-z]+) marker/.exec(head);
         if (!m) continue;
