@@ -50,9 +50,6 @@ CREATE TABLE IF NOT EXISTS inode_revs (
   PRIMARY KEY (branch_id, ino, seq)
 );
 
-CREATE INDEX IF NOT EXISTS idx_inode_revs_lookup
-  ON inode_revs (branch_id, ino, seq DESC);
-
 -- Versioned POSIX directory entries (parent_ino, name) -> child_ino (NULL/deleted=1 is a tombstone)
 CREATE TABLE IF NOT EXISTS dentry_revs (
   branch_id   INTEGER NOT NULL,
@@ -63,9 +60,6 @@ CREATE TABLE IF NOT EXISTS dentry_revs (
   deleted     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (branch_id, parent_ino, name, seq)
 );
-
-CREATE INDEX IF NOT EXISTS idx_dentry_revs_dir
-  ON dentry_revs (branch_id, parent_ino, name, seq DESC);
 
 -- Content-Defined Chunk manifests for CAS-backed files (keyed by file content_hash -> deduped!)
 CREATE TABLE IF NOT EXISTS file_manifests (
@@ -161,4 +155,7 @@ CREATE TABLE IF NOT EXISTS trash_entries (
 
 CREATE INDEX IF NOT EXISTS idx_trash_branch
   ON trash_entries (branch_id, restored_at, deleted_at DESC);
+
+DROP INDEX IF EXISTS idx_inode_revs_lookup;
+DROP INDEX IF EXISTS idx_dentry_revs_dir;
 `;
