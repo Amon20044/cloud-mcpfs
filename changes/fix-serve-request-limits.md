@@ -6,6 +6,6 @@
 
 **Changed:** The `serve` request handler moved to `packages/cli/src/http.ts` (`createMcpHttpHandler`) so it can be tested with a real HTTP server. A malformed limit in the environment stops startup with a message naming the variable.
 
-**Added:** `McpMessageLimits`, `DEFAULT_MCP_MAX_BATCH` and `DEFAULT_MCP_BATCH_CONCURRENCY` in `@mcpfs/core`, and an optional `limits` argument on `handleMcpMessage`.
+**Added:** `McpMessageLimits`, `DEFAULT_MCP_MAX_BATCH` and `DEFAULT_MCP_BATCH_CONCURRENCY` in `@cloud-mcpfs/core`, and an optional `limits` argument on `handleMcpMessage`.
 
 Credit: the design and test cases follow PR #17 by Slayerp1.

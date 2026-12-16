@@ -39,7 +39,7 @@ Cloud-MCPFS separates logical POSIX paths from immutable content-addressed R2/S3
 | **01** | **Cloud File System** | **Beta** | Stable-node POSIX VFS (`inodes`/`dentries`/symlinks/hardlinks), inline `<=16 KiB` + FastCDC R2 CAS, **67 canonical tools**, surgical line & unified-diff editing (`preview_patch`/`apply_patch`), `idempotencyKey`, `expectedVersion` CAS, per-file version history, reversible trash, branch-scoped xattrs, session-isolated `SessionNavigator`, Python FUSE3 mount |
 | **02** | **Cloud Memory** | **Beta** | 4-tier `AgentMemory` (`working`, `episodic`, `semantic`, `procedural`), 4-layer parallel recall, `list`, `update`, `supersede` (xattr provenance), session CoW forks & O(1) rollback — no vector DB required |
 | **03** | **Cloud Workspace** | **Beta** | SQLite-backed workspace (a sharded Durable Object per workspace on the optional Worker template), O(1) CoW `fork`, named `snapshot`, instant `restore`, `diff`, conflict-checked 3-way `merge`, Hibernatable WS `inotify`, RBAC, audit log, grace-period GC |
-| **04** | **Cloud Computer** | **Contract / Roadmap** | Typed `ComputeProvider` interface (`@mcpfs/core`) for optional temporary Sandbox / Docker / K8s / GPU compute attached to permanent workspaces |
+| **04** | **Cloud Computer** | **Contract / Roadmap** | Typed `ComputeProvider` interface (`@cloud-mcpfs/core`) for optional temporary Sandbox / Docker / K8s / GPU compute attached to permanent workspaces |
 | **05** | **Cloud Knowledge** | **Contract / Roadmap** | Typed `SourceConnector` & `SourceProvenance` contracts for optional bulk resumable ingestion pipelines |
 | **06** | **Cloud Agent Runtime** | **Contract / Roadmap** | Typed `DurableJobSpec` & fenced `ResourceLease` contracts for 24×7 scheduled/event-driven agents |
 
@@ -99,7 +99,7 @@ All numbers are real measured runs, local and reproducible with `pnpm bench:scal
 - **`readdir` is the known weak spot.** It grows with the size of one directory (not the whole table): roughly 12 to 19 ms per 1,000 entries, and 849 ms for 10,000. The planned fix is one query per directory plus a prepared-statement cache, plus revision compaction; indexes are created by the engine at bootstrap, so agents never manage indexes themselves.
 - **Not measured yet:** write amplification across many versions (the overwrite growth counter in the harness is unreliable and is being fixed), cold-cache reads, and concurrent writers at scale. The 10M row is metadata only.
 
-**Local `@mcpfs/core` kernel:** O(1) CoW fork **0.026 ms p50** (`33,388 forks/s`, **89.18% storage saved** across 100 agents) · O(1) snapshot **0.014 ms p50** · FastCDC mid-file 128 B edit in 2 MiB = **93.14% bandwidth saved** (`1.86 ms`) · 50-agent concurrent CAS writes = **50/50 exact (`0 lost updates`)**.
+**Local `@cloud-mcpfs/core` kernel:** O(1) CoW fork **0.026 ms p50** (`33,388 forks/s`, **89.18% storage saved** across 100 agents) · O(1) snapshot **0.014 ms p50** · FastCDC mid-file 128 B edit in 2 MiB = **93.14% bandwidth saved** (`1.86 ms`) · 50-agent concurrent CAS writes = **50/50 exact (`0 lost updates`)**.
 
 <details>
 <summary>Reference run: the optional Cloudflare Worker template vs raw R2 (captured 2026-12-13)</summary>
@@ -129,10 +129,10 @@ The gap is mostly network round trips: the engine answers metadata from SQLite i
 
 | Path | Package | Purpose |
 | --- | --- | --- |
-| `packages/core` | `@mcpfs/core` | Zero-dependency Linux VFS engine, FastCDC CAS, SQLite/DO/R2/S3/D1 adapters, resource-aware 4-layer search, `AgentMemory`, `SessionNavigator`, 67-tool MCP JSON-RPC server, Pillars 4–6 extension contracts |
-| `packages/worker` | `@mcpfs/worker` | Cloudflare Worker API gateway, sharded SQLite Durable Object (`McpfsWorkspace`), D1 FTS5 migration, Hibernatable WebSocket `inotify` watch |
-| `packages/sdk` | `@mcpfs/sdk` | Typed HTTP client, Node `fs.promises` adapter, `RemoteAgentMemory`, and **OpenAI / Anthropic / Vercel AI / LangChain / MCP** zero-dep adapters |
-| `packages/cli` | `@mcpfs/cli` | `mcpfs stdio` and `mcpfs serve` (MCP servers over your own SQLite and bucket), plus file commands (`mcpfs ls`, `cat --lines X:Y`, `search`, `fork`, `merge`, ...) that talk to the Worker's HTTP API |
+| `packages/core` | `@cloud-mcpfs/core` | Zero-dependency Linux VFS engine, FastCDC CAS, SQLite/DO/R2/S3/D1 adapters, resource-aware 4-layer search, `AgentMemory`, `SessionNavigator`, 67-tool MCP JSON-RPC server, Pillars 4–6 extension contracts |
+| `packages/worker` | `@cloud-mcpfs/worker` (not published) | Deploy template: Cloudflare Worker API gateway, sharded SQLite Durable Object (`McpfsWorkspace`), D1 FTS5 migration, Hibernatable WebSocket `inotify` watch |
+| `packages/sdk` | `@cloud-mcpfs/sdk` | Typed HTTP client, Node `fs.promises` adapter, `RemoteAgentMemory`, and **OpenAI / Anthropic / Vercel AI / LangChain / MCP** zero-dep adapters |
+| `packages/cli` | `@cloud-mcpfs/cli` | `mcpfs stdio` and `mcpfs serve` (MCP servers over your own SQLite and bucket), plus file commands (`mcpfs ls`, `cat --lines X:Y`, `search`, `fork`, `merge`, ...) that talk to any Cloud MCPFS server over `/mcp` |
 | `packages/fuse` | `mcpfs-fuse` | Python Linux FUSE3 mount bridge (`python mcpfs_fuse.py <url> /mnt/mcpfs`) |
 | `skills/cloud-mcpfs` | Agent Skill | Standard `SKILL.md` + progressive `references/{filesystem,memory,runtime}.md` teaching agents surgical editing, budgeted search, memory provenance & safety |
 | `examples` | | 25 runnable examples: the drive, MCP, the Worker client, Vercel AI SDK, LangChain, LangGraph, OpenAI and Anthropic SDKs, and end-to-end agents |
@@ -160,10 +160,22 @@ pnpm all               # all 25
 
 Storage settings are read from the environment (`cp .env.example .env`). With no bucket configured, chunks go to a local folder.
 
+### Install from npm
+
+`@cloud-mcpfs/core`, `@cloud-mcpfs/sdk` and `@cloud-mcpfs/cli` are set up for npm; the first release is not published yet, so until then use the source build above.
+
+```bash
+npm install @cloud-mcpfs/sdk            # client, adapters and the self-hosted drive (pulls in @cloud-mcpfs/core)
+npx @cloud-mcpfs/cli serve --port 8787  # MCP server over your own SQLite file and bucket
+npx @cloud-mcpfs/cli stdio              # MCP server for a host that starts it
+```
+
+Node 22 or later is required (the drive uses the built-in `node:sqlite`). The Worker in `packages/worker` is a template you deploy, not a package.
+
 ### 1. In Your Own Node / TypeScript Agent (No Server)
 
 ```ts
-import { createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
+import { createSelfHostedMcpfs, loadDotEnv } from "@cloud-mcpfs/sdk/node";
 
 loadDotEnv(".env");
 const drive = createSelfHostedMcpfs(); // SQLite file + your R2/S3 bucket, or local disk
@@ -233,11 +245,11 @@ npx wrangler r2 bucket create mcpfs
 # Optional D1 FTS5:
 # npx wrangler d1 create mcpfs-index
 # npx wrangler d1 execute mcpfs-index --remote --file packages/worker/migrations/0001_mcpfs_d1_index.sql
-pnpm --filter @mcpfs/worker deploy
+pnpm --filter @cloud-mcpfs/worker deploy
 npx wrangler secret put MCPFS_API_KEYS --config packages/worker/wrangler.jsonc
 ```
 
-The Worker answers `503` until keys are set (each at least 16 characters). For local `wrangler dev` only, `MCPFS_INSECURE_NO_AUTH=1` turns auth off. Talk to it with `McpfsClient` from `@mcpfs/sdk`, or point an MCP host at `https://<worker>/mcp?workspace=<name>`; [example 12](./examples/12-worker-client.ts) does both.
+The Worker answers `503` until keys are set (each at least 16 characters). For local `wrangler dev` only, `MCPFS_INSECURE_NO_AUTH=1` turns auth off. Talk to it with `McpfsClient` from `@cloud-mcpfs/sdk`, or point an MCP host at `https://<worker>/mcp?workspace=<name>`; [example 12](./examples/12-worker-client.ts) does both.
 
 ---
 

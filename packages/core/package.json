@@ -1,7 +1,30 @@
 {
-  "name": "@mcpfs/core",
+  "name": "@cloud-mcpfs/core",
   "version": "1.0.0",
   "description": "Linux/POSIX-modeled copy-on-write virtual filesystem engine with FastCDC content-addressable storage and MCP server",
+  "license": "MIT",
+  "author": "Amon Sharma <https://heyamon.com>",
+  "homepage": "https://github.com/Amon20044/cloud-mcpfs/tree/main/packages/core#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Amon20044/cloud-mcpfs.git",
+    "directory": "packages/core"
+  },
+  "bugs": "https://github.com/Amon20044/cloud-mcpfs/issues",
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "filesystem",
+    "posix",
+    "ai-agents",
+    "agent-memory",
+    "sqlite",
+    "cloudflare-r2",
+    "copy-on-write"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -14,5 +37,15 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
   }
 }

@@ -21,7 +21,7 @@ Handy while working:
 pnpm test:watch                 # re-run tests on save
 pnpm test:core                  # only packages/core
 pnpm vitest run -t "gc"         # tests whose name matches
-pnpm --filter @mcpfs/worker dev # local Worker with wrangler
+pnpm --filter @cloud-mcpfs/worker dev # local Worker with wrangler
 ```
 
 ## Repository layout

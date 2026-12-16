@@ -36,7 +36,7 @@ Each memory file is plain **Markdown with YAML frontmatter** (`tier`, `key`, `up
 Never let an autonomous agent mutate shared production memory directly without a safety net:
 
 ```ts
-import { McpfsClient, RemoteAgentMemory } from "@mcpfs/sdk";
+import { McpfsClient, RemoteAgentMemory } from "@cloud-mcpfs/sdk";
 
 const client = new McpfsClient({
   baseUrl: process.env.MCPFS_URL!,
@@ -81,11 +81,11 @@ if (!merge.ok) {
 
 ## 3. Drop-In Tool Calling in Any AI Framework (Zero Boilerplate)
 
-All **42 Linux FS, surgical line-editing, occurrence search, branching, and memory tools** are exposed through zero-dependency adapters in `@mcpfs/sdk`:
+All **42 Linux FS, surgical line-editing, occurrence search, branching, and memory tools** are exposed through zero-dependency adapters in `@cloud-mcpfs/sdk`:
 
 ### OpenAI / DeepSeek / OpenCode / Groq / xAI
 ```ts
-import { McpfsClient, toOpenAITools } from "@mcpfs/sdk";
+import { McpfsClient, toOpenAITools } from "@cloud-mcpfs/sdk";
 
 const client = new McpfsClient({ baseUrl: process.env.MCPFS_URL!, workspace: "app", apiKey: process.env.MCPFS_API_KEY });
 const { tools, handleToolCall } = toOpenAITools(client, {
@@ -101,7 +101,7 @@ const { tools, handleToolCall } = toOpenAITools(client, {
 
 ### Anthropic Claude SDK
 ```ts
-import { toAnthropicTools } from "@mcpfs/sdk";
+import { toAnthropicTools } from "@cloud-mcpfs/sdk";
 
 const { tools, handleToolUse } = toAnthropicTools(client, { readOnly: false });
 // Pass `tools` to anthropic.messages.create({ model, max_tokens, tools, messages })
@@ -111,7 +111,7 @@ const { tools, handleToolUse } = toAnthropicTools(client, { readOnly: false });
 
 ### Vercel AI SDK
 ```ts
-import { toVercelAITools } from "@mcpfs/sdk";
+import { toVercelAITools } from "@cloud-mcpfs/sdk";
 
 const tools = toVercelAITools(client, {
   include: ["fs_cat", "fs_edit_lines", "fs_copy_lines", "fs_search", "fs_search_occurrences", "memory_remember", "memory_recall"],
@@ -121,14 +121,14 @@ const tools = toVercelAITools(client, {
 
 ### LangChain / LangGraph
 ```ts
-import { toLangChainTools } from "@mcpfs/sdk";
+import { toLangChainTools } from "@cloud-mcpfs/sdk";
 
 const tools = toLangChainTools(client, { categories: ["read", "search", "memory"] });
 ```
 
 ### Native MCP (Claude Desktop, Cursor, Windsurf, T3 Code, Codex)
 ```ts
-import { toMcpServerConfig } from "@mcpfs/sdk";
+import { toMcpServerConfig } from "@cloud-mcpfs/sdk";
 
 console.log(JSON.stringify(toMcpServerConfig({
   baseUrl: process.env.MCPFS_URL!,

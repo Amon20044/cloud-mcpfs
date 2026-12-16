@@ -1,4 +1,4 @@
 # The examples are their own pnpm project (own lockfile), so the framework SDKs
 # they use (AI SDK, LangChain, OpenAI, Anthropic, MCP) never enter the library's
-# dependency tree. @mcpfs/core and @mcpfs/sdk are linked from ../packages.
+# dependency tree. @cloud-mcpfs/core and @cloud-mcpfs/sdk are linked from ../packages.
 packages: []

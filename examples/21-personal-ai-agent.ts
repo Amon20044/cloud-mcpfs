@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateText, isStepCount } from "ai";
-import { createSelfHostedMcpfs } from "@mcpfs/sdk/node";
+import { createSelfHostedMcpfs } from "@cloud-mcpfs/sdk/node";
 import { aiSdkModel, mcpfsToolSet } from "./_shared/ai-sdk.ts";
 import { expect, show, step, title } from "./_shared/drive.ts";
 import { describeMode, type ScriptedTurn } from "./_shared/script.ts";

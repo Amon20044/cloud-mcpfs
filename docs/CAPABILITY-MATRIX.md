@@ -8,12 +8,12 @@ This document honestly reconciles the full Cloud-MCPFS 6-system specification ag
 
 | # | System | Status | What Exists in Repository Today |
 | :-: | --- | --- | --- |
-| **01** | **Cloud File System** | **Implemented & Verified** | `LinuxVfsEngine` (`@mcpfs/core`): inode/dentry overlay MVCC, FastCDC CAS (R2/S3), inline SQLite `<=16 KiB`, 67 canonical tools, surgical line & unified-diff editing, `idempotencyKey`, `expectedVersion` CAS, `flock`, RBAC, audit log, per-file version history, reversible trash, branch-scoped xattrs, session-isolated `SessionNavigator`, Python FUSE3 bridge. |
-| **02** | **Cloud Memory** | **Implemented & Verified** | `AgentMemory` (`@mcpfs/core`) + `RemoteAgentMemory` (`@mcpfs/sdk`): 4 configurable tiers (`working`, `episodic`, `semantic`, `procedural`), parallel 4-layer recall, `list`, `update`, `supersede` (xattr provenance), `exportAll`, O(1) session CoW fork/consolidate, O(1) checkpoint/rollback. |
+| **01** | **Cloud File System** | **Implemented & Verified** | `LinuxVfsEngine` (`@cloud-mcpfs/core`): inode/dentry overlay MVCC, FastCDC CAS (R2/S3), inline SQLite `<=16 KiB`, 67 canonical tools, surgical line & unified-diff editing, `idempotencyKey`, `expectedVersion` CAS, `flock`, RBAC, audit log, per-file version history, reversible trash, branch-scoped xattrs, session-isolated `SessionNavigator`, Python FUSE3 bridge. |
+| **02** | **Cloud Memory** | **Implemented & Verified** | `AgentMemory` (`@cloud-mcpfs/core`) + `RemoteAgentMemory` (`@cloud-mcpfs/sdk`): 4 configurable tiers (`working`, `episodic`, `semantic`, `procedural`), parallel 4-layer recall, `list`, `update`, `supersede` (xattr provenance), `exportAll`, O(1) session CoW fork/consolidate, O(1) checkpoint/rollback. |
 | **03** | **Cloud Workspace** | **Implemented & Verified** | Sharded SQLite Durable Object per workspace (`McpfsWorkspace`), O(1) CoW `fork`, named `snapshot`, instant `restore`, `diff`, 3-way `merge` with structured conflict detection, Hibernatable WebSocket `inotify` watch, deferred grace-period GC. |
-| **04** | **Cloud Computer** | **Contract Defined · Provider Roadmap** | Provider-agnostic TypeScript interfaces exported in `@mcpfs/core` (`ComputeProvider`, `ComputerSpec`, `ComputerStatus`, `ExecutionRequest`, `Checkpoint`). Concrete adapters (Cloudflare Sandbox, Docker, K8s, GPU) are planned as optional add-on packages (`@mcpfs/compute-*`) so core storage never depends on compute. |
-| **05** | **Cloud Knowledge (Bulk Ingestion)** | **Contract Defined · Pipeline Roadmap** | Provider-agnostic interfaces exported in `@mcpfs/core` (`SourceConnector`, `DiscoveryRequest`, `SourceReference`, `SourceProvenance`). Durable queue workers, resumable streaming fetchers, and extraction plugins are planned as optional `@mcpfs/ingestion`. |
-| **06** | **Cloud Agent Runtime (24×7 Jobs)** | **Contract Defined · Runtime Roadmap** | Interfaces exported in `@mcpfs/core` (`DurableJobSpec`, `ResourceLease`, `JobState`). Cloudflare Queues / Workflows / Cron Triggers orchestration & orphan compute reconciliation are planned as optional `@mcpfs/runtime`. |
+| **04** | **Cloud Computer** | **Contract Defined · Provider Roadmap** | Provider-agnostic TypeScript interfaces exported in `@cloud-mcpfs/core` (`ComputeProvider`, `ComputerSpec`, `ComputerStatus`, `ExecutionRequest`, `Checkpoint`). Concrete adapters (Cloudflare Sandbox, Docker, K8s, GPU) are planned as optional add-on packages (`@cloud-mcpfs/compute-*`) so core storage never depends on compute. |
+| **05** | **Cloud Knowledge (Bulk Ingestion)** | **Contract Defined · Pipeline Roadmap** | Provider-agnostic interfaces exported in `@cloud-mcpfs/core` (`SourceConnector`, `DiscoveryRequest`, `SourceReference`, `SourceProvenance`). Durable queue workers, resumable streaming fetchers, and extraction plugins are planned as optional `@cloud-mcpfs/ingestion`. |
+| **06** | **Cloud Agent Runtime (24×7 Jobs)** | **Contract Defined · Runtime Roadmap** | Interfaces exported in `@cloud-mcpfs/core` (`DurableJobSpec`, `ResourceLease`, `JobState`). Cloudflare Queues / Workflows / Cron Triggers orchestration & orphan compute reconciliation are planned as optional `@cloud-mcpfs/runtime`. |
 
 ---
 
@@ -41,7 +41,7 @@ This document honestly reconciles the full Cloud-MCPFS 6-system specification ag
 | `cat`, `cat_range` (`startLine..endLine`, `nl`), `head`, `tail`, `wc` | **Implemented** | `vfs.cat`, `vfs.head`, `vfs.tail`, `vfs.wc` |
 | `read`, `pread` (byte range), `batch_read` (parallel) | **Implemented** | Byte-range chunk overlap fetching in `materializeInode` |
 | `stat`, `lstat`, `access`, `du`, `df`/`statfs` | **Implemented** | `vfs.stat`, `vfs.lstat`, `vfs.access`, `vfs.du`, `vfs.statfs` |
-| Direct edge-cached blob download | **Implemented** | `/v1/blobs/:hash` in `@mcpfs/worker` |
+| Direct edge-cached blob download | **Implemented** | `/v1/blobs/:hash` in `@cloud-mcpfs/worker` |
 | `tail_follow`, `read_stream` (multipart), `hexdump`, `strings`, `file` | **Roadmap** | Live `inotify` WS exists; streaming helpers & binary inspectors planned |
 
 ### D. Surgical Editing & Concurrency Safety
@@ -73,7 +73,7 @@ This document honestly reconciles the full Cloud-MCPFS 6-system specification ag
 | `chmod`, `chown`, `utimes`, `flock` / `funlock`, RBAC, `audit_log` | **Implemented** | Server-side `ActorContext` authorization + TTL locks |
 | `setfattr`, `getfattr`, `listxattr`, `removexattr` | **Implemented** | Branch-scoped versioned `xattrs` table |
 | Live change stream (`inotify`) | **Implemented** | Hibernatable WebSocket `/watch` in Durable Object |
-| `tar` / `zip` / `gzip` / `zstd` / `rsync` / multipart transfers | **Roadmap** | Planned `@mcpfs/transfer` module |
+| `tar` / `zip` / `gzip` / `zstd` / `rsync` / multipart transfers | **Roadmap** | Planned `@cloud-mcpfs/transfer` module |
 
 ---
 

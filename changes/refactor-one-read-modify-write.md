@@ -4,4 +4,4 @@
 
 **Changed:** `applyPatch`, `restoreVersion`, append, pwrite, truncate and the line editors all share one read-modify-write path. `previewPatch` and `applyPatch` share one patch implementation.
 
-**Added:** `applyUnifiedDiff(original, diff, path)` in `@mcpfs/core`, the pure patch step with no I/O.
+**Added:** `applyUnifiedDiff(original, diff, path)` in `@cloud-mcpfs/core`, the pure patch step with no I/O.

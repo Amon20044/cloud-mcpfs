@@ -2,4 +2,4 @@
 
 **Fixed:** Search excerpts point at the matching number, not at a longer number that contains it.
 
-**Added:** `findTerm` and `isNumberTerm` in `@mcpfs/core`: the matching rule the index, path and content layers now share.
+**Added:** `findTerm` and `isNumberTerm` in `@cloud-mcpfs/core`: the matching rule the index, path and content layers now share.

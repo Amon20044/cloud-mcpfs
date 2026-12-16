@@ -10,7 +10,7 @@
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSelfHostedMcpfs } from "@mcpfs/sdk/node";
+import { createSelfHostedMcpfs } from "@cloud-mcpfs/sdk/node";
 import { expect, show, step, title } from "./_shared/drive.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "mcpfs-example-"));

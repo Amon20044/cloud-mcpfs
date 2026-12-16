@@ -6,4 +6,4 @@
 
 **Changed:** `moveLines` within one file refuses to move lines to a place inside themselves, as `ed`'s `m` command does. It used to put them somewhere further down.
 
-**Added:** `resolveLineRange` and `resolveInsertPoint` in `@mcpfs/core`: the one range check the line editors share, with the same error message everywhere.
+**Added:** `resolveLineRange` and `resolveInsertPoint` in `@cloud-mcpfs/core`: the one range check the line editors share, with the same error message everywhere.

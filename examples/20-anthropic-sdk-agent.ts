@@ -12,7 +12,7 @@
  */
 import Anthropic from "@anthropic-ai/sdk";
 import type { Message, MessageParam, ToolResultBlockParam } from "@anthropic-ai/sdk/resources/messages";
-import { toAnthropicTools } from "@mcpfs/sdk";
+import { toAnthropicTools } from "@cloud-mcpfs/sdk";
 import { expect, openDrive, show, step, title } from "./_shared/drive.ts";
 import { describeMode, liveModel, ScriptPlayer, type ScriptedTurn } from "./_shared/script.ts";
 

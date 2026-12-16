@@ -35,6 +35,25 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
 
+  package:
+    name: npm packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      # Pack what npm would get, check the tarballs, then install them into an empty project and run them.
+      - run: pnpm -r --filter @cloud-mcpfs/core --filter @cloud-mcpfs/sdk --filter @cloud-mcpfs/cli pack --pack-destination dist-pack
+      - run: node scripts/ci/check-tarballs.mjs dist-pack
+      - run: node scripts/ci/smoke-packed.mjs dist-pack
+
   extras:
     name: fuse + bench smoke
     runs-on: ubuntu-latest

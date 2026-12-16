@@ -26,16 +26,16 @@ importers:
 
   benchmarks:
     dependencies:
-      '@mcpfs/core':
+      '@cloud-mcpfs/core':
         specifier: workspace:*
         version: link:../packages/core
-      '@mcpfs/sdk':
+      '@cloud-mcpfs/sdk':
         specifier: workspace:*
         version: link:../packages/sdk
 
   packages/cli:
     dependencies:
-      '@mcpfs/sdk':
+      '@cloud-mcpfs/sdk':
         specifier: workspace:*
         version: link:../sdk
 
@@ -43,13 +43,13 @@ importers:
 
   packages/sdk:
     dependencies:
-      '@mcpfs/core':
+      '@cloud-mcpfs/core':
         specifier: workspace:*
         version: link:../core
 
   packages/worker:
     dependencies:
-      '@mcpfs/core':
+      '@cloud-mcpfs/core':
         specifier: workspace:*
         version: link:../core
 

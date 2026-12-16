@@ -6,4 +6,4 @@
 
 **Added:** `wc` reports `newlines`, the number POSIX `wc -l` prints, beside `lines`. `chars` counts characters rather than UTF-16 code units, so an emoji counts once.
 
-**Added:** `splitLines`, `joinLines`, `countLines` and `countNewlines` in `@mcpfs/core`, the one line model every line tool now uses.
+**Added:** `splitLines`, `joinLines`, `countLines` and `countNewlines` in `@cloud-mcpfs/core`, the one line model every line tool now uses.

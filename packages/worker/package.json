@@ -1,5 +1,6 @@
 {
-  "name": "@mcpfs/worker",
+  "name": "@cloud-mcpfs/worker",
+  "private": true,
   "version": "1.0.0",
   "description": "Cloudflare Workers + SQLite Durable Objects + R2 edge host for Cloud MCPFS",
   "type": "module",
@@ -10,6 +11,6 @@
     "build": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@mcpfs/core": "workspace:*"
+    "@cloud-mcpfs/core": "workspace:*"
   }
 }

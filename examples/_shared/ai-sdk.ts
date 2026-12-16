@@ -6,7 +6,7 @@ import { anthropic } from "@ai-sdk/anthropic";
 import { openai } from "@ai-sdk/openai";
 import { jsonSchema, tool, type LanguageModel, type ToolSet } from "ai";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
-import { toVercelAITools, type ToolAdapterOptions, type ToolTarget } from "@mcpfs/sdk";
+import { toVercelAITools, type ToolAdapterOptions, type ToolTarget } from "@cloud-mcpfs/sdk";
 import { liveModel, ScriptPlayer, type LiveModel, type ScriptedTurn } from "./script.ts";
 
 /**

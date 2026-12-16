@@ -1,0 +1,2 @@
+**Changed:** the packages are renamed to `@cloud-mcpfs/core`, `@cloud-mcpfs/sdk` and `@cloud-mcpfs/cli` (the `@mcpfs` scope on npm belongs to another project), with license, repository, engines, files and public access set so they can be published. Install with `npm install @cloud-mcpfs/sdk`, or run `npx @cloud-mcpfs/cli serve`.
+**Added:** a CI job that packs the three packages, installs the tarballs into an empty project and runs the engine, the SDK and the `mcpfs` command from them; the release workflow runs the same check before publishing.

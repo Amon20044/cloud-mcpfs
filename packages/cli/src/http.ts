@@ -5,7 +5,7 @@ import {
   jsonRpcParseError,
   type ApiKeyAuthenticator,
   type SelfHostedMcpfs,
-} from "@mcpfs/sdk/node";
+} from "@cloud-mcpfs/sdk/node";
 
 /** Default cap on one POST /mcp body: 16 MiB. */
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;

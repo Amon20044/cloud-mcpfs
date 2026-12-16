@@ -2,7 +2,7 @@
  * Shared helpers for the examples: an in-memory drive, a small seeded project,
  * and console output that reads well in a terminal and in CI logs.
  */
-import { createSelfHostedMcpfs, type SelfHostedMcpfsOptions } from "@mcpfs/sdk/node";
+import { createSelfHostedMcpfs, type SelfHostedMcpfsOptions } from "@cloud-mcpfs/sdk/node";
 
 export type Drive = ReturnType<typeof createSelfHostedMcpfs>;
 

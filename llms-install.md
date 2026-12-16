@@ -37,7 +37,7 @@ Add to your MCP client configuration:
 ## Option 2: Plug Directly Into Your Node / TypeScript Agent as a Library
 
 ```ts
-import { createSelfHostedMcpfs, loadDotEnv } from "@mcpfs/sdk/node";
+import { createSelfHostedMcpfs, loadDotEnv } from "@cloud-mcpfs/sdk/node";
 
 loadDotEnv(".env");
 const drive = createSelfHostedMcpfs();
@@ -60,7 +60,7 @@ Then connect any Streamable HTTP MCP client to `http://127.0.0.1:8787/mcp`.
 
 ## Option 4 (Optional): Deploy on Your Own Cloudflare Account
 
-If you prefer edge SQLite Durable Objects + D1 + R2 on your own Cloudflare account, see `packages/worker/wrangler.jsonc` and deploy with `pnpm --filter @mcpfs/worker deploy`.
+If you prefer edge SQLite Durable Objects + D1 + R2 on your own Cloudflare account, see `packages/worker/wrangler.jsonc` and deploy with `pnpm --filter @cloud-mcpfs/worker deploy`.
 
 ## Agent Skill
 

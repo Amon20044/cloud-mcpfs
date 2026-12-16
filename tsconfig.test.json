@@ -10,10 +10,10 @@
     ],
     "baseUrl": ".",
     "paths": {
-      "@mcpfs/core": [
+      "@cloud-mcpfs/core": [
         "packages/core/src/index.ts"
       ],
-      "@mcpfs/sdk": [
+      "@cloud-mcpfs/sdk": [
         "packages/sdk/src/index.ts"
       ]
     }

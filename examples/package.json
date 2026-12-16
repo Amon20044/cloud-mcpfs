@@ -1,5 +1,5 @@
 {
-  "name": "@mcpfs/examples",
+  "name": "@cloud-mcpfs/examples",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -21,8 +21,8 @@
     "@langchain/core": "1.5.5",
     "@langchain/langgraph": "1.8.1",
     "@langchain/openai": "1.8.8",
-    "@mcpfs/core": "link:../packages/core",
-    "@mcpfs/sdk": "link:../packages/sdk",
+    "@cloud-mcpfs/core": "link:../packages/core",
+    "@cloud-mcpfs/sdk": "link:../packages/sdk",
     "@modelcontextprotocol/sdk": "1.32.2",
     "ai": "7.1.5",
     "openai": "7.74.0",

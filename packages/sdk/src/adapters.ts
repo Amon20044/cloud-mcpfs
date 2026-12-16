@@ -4,7 +4,7 @@ import {
   MCP_TOOLS,
   type ActorContext,
   type McpToolDef,
-} from "@mcpfs/core";
+} from "@cloud-mcpfs/core";
 import type { McpfsClient } from "./client.ts";
 
 /**

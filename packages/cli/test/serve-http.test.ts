@@ -1,8 +1,8 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { handleMcpMessage } from "@mcpfs/core";
-import { createSelfHostedMcpfs } from "@mcpfs/sdk/node";
+import { handleMcpMessage } from "@cloud-mcpfs/core";
+import { createSelfHostedMcpfs } from "@cloud-mcpfs/sdk/node";
 import { createMcpHttpHandler, positiveIntEnv, serveLimitsFromEnv, type McpHttpOptions } from "../src/http.ts";
 
 // Request limits for `mcpfs serve`. The idea and the test cases follow PR #17 by Slayerp1.

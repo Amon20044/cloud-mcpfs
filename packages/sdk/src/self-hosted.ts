@@ -18,7 +18,7 @@ import {
   type JsonRpcResponse,
   type McpMessageLimits,
   type PartialMcpfsConfig,
-} from "@mcpfs/core";
+} from "@cloud-mcpfs/core";
 import {
   toAnthropicTools,
   toLangChainTools,
@@ -240,7 +240,7 @@ export {
   handleMcpRequest,
   jsonRpcParseError,
   type McpMessageLimits,
-} from "@mcpfs/core";
+} from "@cloud-mcpfs/core";
 
 /** API key helpers for servers built on the self-hosted drive (used by `mcpfs serve`). */
-export { ApiKeyAuthenticator, apiKeysFromEnv, checkServerAuth, parseApiKeys, type ApiKeyEntry } from "@mcpfs/core";
+export { ApiKeyAuthenticator, apiKeysFromEnv, checkServerAuth, parseApiKeys, type ApiKeyEntry } from "@cloud-mcpfs/core";

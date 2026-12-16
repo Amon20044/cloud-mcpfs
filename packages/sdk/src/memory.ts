@@ -1,4 +1,4 @@
-import type { LayeredSearchResult, MemoryTier, MergeResult, SnapshotInfo } from "@mcpfs/core";
+import type { LayeredSearchResult, MemoryTier, MergeResult, SnapshotInfo } from "@cloud-mcpfs/core";
 import type { McpfsClient } from "./client.ts";
 
 /**
