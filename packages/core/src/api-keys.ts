@@ -154,9 +154,9 @@ export class ApiKeyAuthenticator {
    * `x-mcpfs-agent` header) is appended as `key/label` to tell agents apart.
    */
   async authenticate(authorization: string | null | undefined, agentLabel?: string | null): Promise<ActorContext | null> {
-    const match = /^Bearer\s+(.+)$/i.exec(authorization?.trim() ?? "");
-    if (!match) return null;
-    return (await this.authenticateKey(match[1]!.trim(), agentLabel))?.actor ?? null;
+    const key = bearerToken(authorization);
+    if (key === null) return null;
+    return (await this.authenticateKey(key, agentLabel))?.actor ?? null;
   }
 
   /** Like `authenticate`, for a bare key; also returns the matched entry (for its tenant). */
@@ -207,4 +207,16 @@ export function checkServerAuth(opts: { host: string; auth: ApiKeyAuthenticator;
     `refusing to listen on ${opts.host} without an API key. Set MCPFS_API_KEYS or MCPFS_API_KEY, ` +
       `listen on 127.0.0.1, or set MCPFS_INSECURE_NO_AUTH=1 to accept an open server.`,
   );
+}
+
+/**
+ * The key in an `Authorization: Bearer <key>` header, or null. Parsed without a backtracking
+ * regex, so a long run of spaces can't make it slow; a key with a line break is refused.
+ */
+export function bearerToken(header: string | null | undefined): string | null {
+  const value = header?.trim() ?? "";
+  if (value.length < 7 || value.slice(0, 6).toLowerCase() !== "bearer" || !/\s/.test(value[6]!)) return null;
+  const key = value.slice(7).trim();
+  if (key === "" || /[\r\n\u2028\u2029]/.test(key)) return null;
+  return key;
 }

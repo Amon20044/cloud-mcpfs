@@ -50,9 +50,17 @@ function slugifyKey(raw: string): string {
   const clean = raw
     .toLowerCase()
     .replace(/[^a-z0-9/_-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^[-/]+|[-/]+$/g, "");
-  return clean || `note-${Date.now().toString(36)}`;
+    .replace(/-+/g, "-");
+  return trimSlugEdges(clean) || `note-${Date.now().toString(36)}`;
+}
+
+/** Drops leading and trailing `-` and `/` with a scan: `/[-/]+$/` is quadratic on long runs. */
+function trimSlugEdges(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && (s[start] === "-" || s[start] === "/")) start++;
+  while (end > start && (s[end - 1] === "-" || s[end - 1] === "/")) end--;
+  return s.slice(start, end);
 }
 
 function renderMemoryMarkdown(input: RememberInput, isoNow: string): string {

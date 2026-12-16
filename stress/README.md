@@ -8,6 +8,7 @@ operations that still fail and saves it as a trace you can replay.
 ```bash
 pnpm stress                                  # 20 seeds, known issues stepped around
 pnpm stress --seeds 5 --start-seed 1234      # pick the seeds
+pnpm stress --skip-slow                      # what each PR runs: no 256-deep fork chains or 60+ deep trees
 pnpm stress:hunt                             # one focused run per open known issue
 pnpm stress --replay stress/out/traces/seed-1234.json
 ```
@@ -40,15 +41,22 @@ says which issues still reproduce, and a finding that still fails with every ope
 switched off is reported as a new bug.
 
 When a PR fixes one of them, set its `status` to `"fixed"` in the same PR. From then on every
-run exercises that area, and a repeat fails CI.
+run exercises that area, and a repeat fails CI. All nine issues the suite was written around
+(ISS-01 to ISS-05, ISS-13, ISS-14, ISS-16, ISS-28) are fixed, so every run now checks them.
+
+The model follows the engine's rules where they are deliberate: `restore` rewinds by
+appending a revision and keeps every snapshot, a fork past `maxForkDepth` (256) fails with
+`EMLINK`, and search only promises to find text in files the index keeps (at most
+`maxIndexBytes`, and no NUL byte in the first 4 KiB).
 
 ## In CI
 
-- `ci.yml`, job `stress (random seeds)`: 10 fresh seeds per run (about a minute), part of the
-  required `ci` check. On failure the `stress-pr-<run id>` artifact holds the shrunk trace.
+- `ci.yml`, job `stress (random seeds)`: 10 fresh seeds per run with `--skip-slow` (about a
+  minute and a half), part of the required `ci` check. Deep fork chains and very deep trees
+  make a seed take minutes, so they run nightly instead. On failure the `stress-pr-<run id>` artifact holds the shrunk trace.
   Replay it on `main` to see whether your change caused it.
-- `stress-nightly.yml`: a 60-seed soak with longer sequences, and the per-issue hunt. Both
-  upload their report and traces.
+- `stress-nightly.yml`: a 60-seed soak with longer sequences and every check, including the
+  slow ones, and the per-issue hunt. Both upload their report and traces.
 
 ## Reading a failure
 
