@@ -51,13 +51,14 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_read",
     category: "read",
-    description: "Read UTF-8 file text or byte range [offset, offset+length) via POSIX pread.",
+    description: "Read a file, or the byte range [offset, offset+length) via POSIX pread, as UTF-8 text or, with encoding base64, as { encoding, size, data } for binary files.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string" },
         offset: { type: "integer", minimum: 0 },
         length: { type: "integer", minimum: 0 },
+        encoding: { type: "string", enum: ["utf8", "base64"], description: "utf8 (default) or base64 for binary data" },
         branch: { type: "string" },
       },
       required: ["path"],
@@ -112,6 +113,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       properties: {
         paths: { type: "array", items: { type: "string" } },
+        concurrency: { type: "integer", minimum: 1, maximum: 64 },
         branch: { type: "string" },
       },
       required: ["paths"],
@@ -178,12 +180,14 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_write",
     category: "write",
-    description: "Write UTF-8 text to a file (inline SQLite <=16KiB, FastCDC R2 CAS >16KiB) with optional optimistic version check and idempotencyKey.",
+    description: "Write a file (inline SQLite <=16KiB, FastCDC R2 CAS >16KiB) with optional optimistic version check and idempotencyKey. Content is UTF-8 text, or base64 with encoding base64. With offset, writes those bytes at that position (POSIX pwrite) and keeps the rest of the file.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string" },
         content: { type: "string" },
+        encoding: { type: "string", enum: ["utf8", "base64"], description: "utf8 (default) or base64 for binary data" },
+        offset: { type: "integer", minimum: 0, description: "Byte offset for a positional write (pwrite)" },
         createParents: { type: "boolean" },
         expectedVersion: { type: "integer", minimum: 0 },
         idempotencyKey: { type: "string" },
@@ -208,6 +212,7 @@ export const MCP_TOOLS: McpToolDef[] = [
             required: ["path", "content"],
           },
         },
+        concurrency: { type: "integer", minimum: 1, maximum: 64 },
         branch: { type: "string" },
       },
       required: ["files"],
@@ -226,10 +231,10 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: "fs_append",
     category: "write",
-    description: "Append UTF-8 text to a file (creating it if missing).",
+    description: "Append UTF-8 text, or base64 bytes with encoding base64, to a file (creating it if missing).",
     inputSchema: {
       type: "object",
-      properties: { path: { type: "string" }, content: { type: "string" }, branch: { type: "string" } },
+      properties: { path: { type: "string" }, content: { type: "string" }, encoding: { type: "string", enum: ["utf8", "base64"], description: "utf8 (default) or base64 for binary data" }, branch: { type: "string" } },
       required: ["path", "content"],
     },
   },
@@ -343,7 +348,12 @@ export const MCP_TOOLS: McpToolDef[] = [
     description: "Create a directory (supports recursive mkdir -p).",
     inputSchema: {
       type: "object",
-      properties: { path: { type: "string" }, recursive: { type: "boolean" }, branch: { type: "string" } },
+      properties: {
+        path: { type: "string" },
+        recursive: { type: "boolean" },
+        mode: { type: "integer", minimum: 0, maximum: 0o7777 },
+        branch: { type: "string" },
+      },
       required: ["path"],
     },
   },
@@ -660,6 +670,28 @@ export const MCP_TOOLS: McpToolDef[] = [
     },
   },
   {
+    name: "fs_branches",
+    category: "branch",
+    description: "List branches with their parent, fork depth and head.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "fs_delete_branch",
+    category: "branch",
+    description: "Delete a branch (not the default branch). Its files stay reachable from other branches that share them.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "fs_snapshots",
+    category: "branch",
+    description: "List named snapshots with their branch and commit.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "fs_diff",
     category: "branch",
     description: "Diff file-level changes between two branches or snapshots.",
@@ -720,6 +752,30 @@ export const MCP_TOOLS: McpToolDef[] = [
     },
   },
   {
+    name: "memory_start_session",
+    category: "memory",
+    description: "Start an isolated memory session: an O(1) fork named after sessionId. Work there, then memory_consolidate merges it back.",
+    inputSchema: {
+      type: "object",
+      properties: { sessionId: { type: "string" }, fromBranch: { type: "string" } },
+      required: ["sessionId"],
+    },
+  },
+  {
+    name: "memory_consolidate",
+    category: "memory",
+    description: "Checkpoint the target branch, then merge a session branch into it with the given conflict strategy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionBranch: { type: "string" },
+        targetBranch: { type: "string" },
+        strategy: { type: "string", enum: ["abort", "ours", "theirs"] },
+      },
+      required: ["sessionBranch"],
+    },
+  },
+  {
     name: "memory_checkpoint",
     category: "memory",
     description: "Create an instant O(1) memory snapshot before risky agent reasoning or writes.",
@@ -773,6 +829,66 @@ export const MCP_TOOLS: McpToolDef[] = [
 
   // ---------- Telemetry & Audit ----------
   {
+    name: "fs_truncate",
+    category: "write",
+    description: "Truncate or extend a file to exactly length bytes (POSIX truncate); extending pads with zero bytes.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, length: { type: "integer", minimum: 0 }, branch: { type: "string" } },
+      required: ["path", "length"],
+    },
+  },
+  {
+    name: "fs_rmdir",
+    category: "write",
+    description: "Remove an empty directory (POSIX rmdir); fails with ENOTEMPTY otherwise.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_readlink",
+    category: "read",
+    description: "Return the target a symlink points to (POSIX readlink).",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, branch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_chown",
+    category: "write",
+    description: "Set a file's numeric owner and group (POSIX chown).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        uid: { type: "integer", minimum: 0 },
+        gid: { type: "integer", minimum: 0 },
+        branch: { type: "string" },
+      },
+      required: ["path", "uid", "gid"],
+    },
+  },
+  {
+    name: "fs_lock",
+    category: "write",
+    description: "Take a shared or exclusive advisory lock on a path with a TTL, or release yours with mode unlock (POSIX flock).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        mode: { type: "string", enum: ["shared", "exclusive", "unlock"] },
+        ttlMs: { type: "integer", minimum: 1 },
+        branch: { type: "string" },
+      },
+      required: ["path", "mode"],
+    },
+  },
+  {
     name: "fs_statfs",
     category: "admin",
     description: "Return filesystem & CAS deduplication telemetry (branches, files, physical vs logical bytes, dedup %).",
@@ -788,6 +904,15 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: "object",
       properties: { limit: { type: "integer", minimum: 0 }, agent: { type: "string" }, branch: { type: "string" } },
+    },
+  },
+  {
+    name: "fs_gc",
+    category: "admin",
+    description: "Garbage-collect chunks no branch, snapshot or version still references, older than the grace period. Needs the admin scope.",
+    inputSchema: {
+      type: "object",
+      properties: { gracePeriodMs: { type: "integer", minimum: 0 } },
     },
   },
 ];
@@ -956,9 +1081,15 @@ export async function handleMcpRequest(
                 name === "memory_list" ||
                 name === "fs_statfs" ||
                 name === "fs_audit" ||
-                name === "fs_diff";
+                name === "fs_diff" ||
+                name === "fs_branches" ||
+                name === "fs_snapshots";
               const destructive =
                 name === "fs_rm" ||
+                name === "fs_rmdir" ||
+                name === "fs_truncate" ||
+                name === "fs_delete_branch" ||
+                name === "fs_gc" ||
                 name === "fs_restore" ||
                 name === "memory_rollback" ||
                 name === "fs_delete_lines";
@@ -971,6 +1102,7 @@ export async function handleMcpRequest(
                 name === "fs_prepend" ||
                 name === "fs_move_lines" ||
                 name === "fs_chmod" ||
+                name === "fs_chown" ||
                 name === "fs_setfattr";
               return {
                 name,
@@ -1131,6 +1263,35 @@ export function unwrapToolResult(result: { structuredContent?: unknown; content?
  * contract: an unknown tool or a wrong argument throws `McpInvalidParamsError`
  * before anything is read or written.
  */
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/** Encodes bytes as standard base64 without depending on Node's Buffer (runs in Workers too). */
+export function bytesToBase64(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    out += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(out);
+}
+
+/** Decodes standard base64; whitespace is ignored and anything else that is not base64 is EINVAL. */
+export function base64ToBytes(text: string, where = "base64"): Uint8Array {
+  const clean = text.replace(/\s+/g, "");
+  if (clean.length % 4 === 1 || !BASE64_RE.test(clean)) {
+    throw new PosixError("EINVAL", `${where}: content is not valid base64`);
+  }
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/** A tool's `content` argument as text, or as bytes when `encoding` is base64. */
+function toolContent(a: Record<string, unknown>, tool: string): string | Uint8Array {
+  const content = String(a.content ?? "");
+  return a.encoding === "base64" ? base64ToBytes(content, tool) : content;
+}
+
 export async function dispatchMcpTool(
   vfs: LinuxVfsEngine,
   name: string,
@@ -1153,7 +1314,12 @@ export async function dispatchMcpTool(
         actor,
       });
     case "fs_read": {
-      if (typeof a.offset === "number" || typeof a.length === "number") {
+      const ranged = typeof a.offset === "number" || typeof a.length === "number";
+      if (a.encoding === "base64") {
+        const bytes = await vfs.pread(String(a.path), Number(a.offset ?? 0), typeof a.length === "number" ? a.length : undefined, { branch, actor });
+        return { path: String(a.path), encoding: "base64", size: bytes.byteLength, data: bytesToBase64(bytes) };
+      }
+      if (ranged) {
         const bytes = await vfs.pread(String(a.path), Number(a.offset ?? 0), typeof a.length === "number" ? a.length : undefined, { branch, actor });
         return new TextDecoder().decode(bytes);
       }
@@ -1166,20 +1332,35 @@ export async function dispatchMcpTool(
     case "fs_wc":
       return vfs.wc(String(a.path), { branch, actor });
     case "fs_batch_read":
-      return vfs.batchRead((a.paths as string[]) ?? [], { branch, actor });
+      return vfs.batchRead((a.paths as string[]) ?? [], {
+        branch,
+        concurrency: typeof a.concurrency === "number" ? a.concurrency : undefined,
+        actor,
+      });
     case "fs_batch_write":
-      return vfs.batchWrite((a.files as { path: string; content: string; mode?: number }[]) ?? [], { branch, actor });
+      return vfs.batchWrite((a.files as { path: string; content: string; mode?: number }[]) ?? [], {
+        branch,
+        concurrency: typeof a.concurrency === "number" ? a.concurrency : undefined,
+        actor,
+      });
     case "fs_touch":
       return vfs.touch(String(a.path), { branch, actor });
-    case "fs_write":
-      return vfs.writeFile(String(a.path), String(a.content ?? ""), {
+    case "fs_write": {
+      const content = toolContent(a, "fs_write");
+      const opts = {
         branch,
         createParents: Boolean(a.createParents ?? true),
         expectedVersion: typeof a.expectedVersion === "number" ? a.expectedVersion : undefined,
         idempotencyKey: typeof a.idempotencyKey === "string" ? a.idempotencyKey : undefined,
         mode: typeof a.mode === "number" ? a.mode : undefined,
         actor,
-      });
+      };
+      if (typeof a.offset === "number") {
+        const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+        return vfs.pwrite(String(a.path), bytes, a.offset, opts);
+      }
+      return vfs.writeFile(String(a.path), content, opts);
+    }
     case "fs_edit":
       return vfs.editFile(String(a.path), String(a.oldString), String(a.newString), {
         branch,
@@ -1234,13 +1415,37 @@ export async function dispatchMcpTool(
         actor,
       });
     case "fs_append":
-      return vfs.appendFile(String(a.path), String(a.content ?? ""), { branch, createParents: true, actor });
+      return vfs.appendFile(String(a.path), toolContent(a, "fs_append"), { branch, createParents: true, actor });
     case "fs_stat":
       return a.followSymlinks === false ? vfs.lstat(String(a.path), { branch, actor }) : vfs.stat(String(a.path), { branch, actor });
     case "fs_ls":
       return vfs.readdir(typeof a.path === "string" ? a.path : "/", { branch, actor });
     case "fs_mkdir":
-      return vfs.mkdir(String(a.path), { branch, recursive: Boolean(a.recursive ?? true), actor });
+      return vfs.mkdir(String(a.path), {
+        branch,
+        recursive: Boolean(a.recursive ?? true),
+        mode: typeof a.mode === "number" ? a.mode : undefined,
+        actor,
+      });
+    case "fs_rmdir":
+      vfs.rmdir(String(a.path), { branch, actor });
+      return { ok: true, removed: String(a.path) };
+    case "fs_readlink":
+      return { path: String(a.path), target: vfs.readlink(String(a.path), { branch, actor }) };
+    case "fs_truncate":
+      return vfs.truncate(String(a.path), Number(a.length), { branch, actor });
+    case "fs_chown":
+      return vfs.chown(String(a.path), Number(a.uid), Number(a.gid), { branch, actor });
+    case "fs_lock":
+      if (a.mode === "unlock") {
+        vfs.funlock(String(a.path), { branch, actor });
+        return { ok: true, unlocked: String(a.path) };
+      }
+      return vfs.flock(String(a.path), a.mode as "shared" | "exclusive", {
+        branch,
+        ttlMs: typeof a.ttlMs === "number" ? a.ttlMs : undefined,
+        actor,
+      });
     case "fs_rm":
       vfs.rm(String(a.path), { branch, recursive: Boolean(a.recursive), force: Boolean(a.force), actor });
       return { ok: true, removed: String(a.path) };
@@ -1386,6 +1591,13 @@ export async function dispatchMcpTool(
       return vfs.snapshot(String(a.name), { branch, message: typeof a.message === "string" ? a.message : "", actor });
     case "fs_restore":
       return vfs.restore(String(a.name), { actor });
+    case "fs_branches":
+      return vfs.listBranches();
+    case "fs_delete_branch":
+      vfs.deleteBranch(String(a.name), { actor });
+      return { ok: true, deleted: String(a.name) };
+    case "fs_snapshots":
+      return vfs.listSnapshots();
     case "fs_diff":
       return vfs.diff(String(a.from), String(a.to));
     case "fs_merge":
@@ -1410,6 +1622,17 @@ export async function dispatchMcpTool(
         limit: typeof a.limit === "number" ? a.limit : 8,
         includeSuperseded: a.includeSuperseded === true,
         branch,
+        actor,
+      });
+    case "memory_start_session":
+      return mem.startSession(String(a.sessionId), {
+        fromBranch: typeof a.fromBranch === "string" ? a.fromBranch : undefined,
+        actor,
+      });
+    case "memory_consolidate":
+      return mem.consolidateSession(String(a.sessionBranch), {
+        targetBranch: typeof a.targetBranch === "string" ? a.targetBranch : undefined,
+        strategy: a.strategy as "abort" | "ours" | "theirs" | undefined,
         actor,
       });
     case "memory_checkpoint":
@@ -1445,6 +1668,8 @@ export async function dispatchMcpTool(
         agent: typeof a.agent === "string" ? a.agent : undefined,
         branch: typeof a.branch === "string" ? a.branch : undefined,
       });
+    case "fs_gc":
+      return vfs.gc({ gracePeriodMs: typeof a.gracePeriodMs === "number" ? a.gracePeriodMs : undefined, actor });
     default:
       // Listed in MCP_TOOLS but not wired up here: a server bug, not a caller mistake.
       throw new Error(`MCP tool '${name}' has no handler`);

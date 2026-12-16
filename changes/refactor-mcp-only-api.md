@@ -1,0 +1,4 @@
+**Removed:** the Worker's REST API (`/v1/ws/:workspace/fs/*`, `/branches`, `/snapshots`, `/memory/*`, `/statfs`, `/audit`, `/gc`). Every operation is an MCP tool on `POST /mcp?workspace=<id>`; the `/v1/ws/:workspace/watch` WebSocket and the `/v1/blobs/:hash` reads stay.
+**Added:** 11 MCP tools that only REST had: `fs_truncate`, `fs_rmdir`, `fs_readlink`, `fs_chown`, `fs_lock`, `fs_branches`, `fs_delete_branch`, `fs_snapshots`, `memory_start_session`, `memory_consolidate` and `fs_gc` (67 tools in all).
+**Added:** binary data over MCP: `fs_read`, `fs_write` and `fs_append` take `encoding: "base64"`, and `fs_write` takes `offset` for positional writes (pwrite).
+**Changed:** `McpfsClient`, `RemoteAgentMemory` and the FUSE mount call MCP tools, so the CLI's file commands and the FUSE mount now work against `mcpfs serve` as well as a Worker (ISS-17).

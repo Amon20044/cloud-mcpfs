@@ -39,7 +39,7 @@ describe("Self-hosted plug-in library (SQLite + FTS5 + LocalFileBlobStore / BYO 
       const openai = drive.openAI({ readOnly: true });
       expect(openai.tools.length).toBeGreaterThan(15);
       const mcp = await drive.handleMcp({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-      expect((mcp.result as { tools: unknown[] }).tools.length).toBe(56);
+      expect((mcp.result as { tools: unknown[] }).tools.length).toBe(67);
 
       drive.close();
 

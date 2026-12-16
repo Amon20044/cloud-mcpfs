@@ -220,8 +220,8 @@ describe("Cloud-MCPFS spec evolution (idempotency, patches, versions, trash, xat
     expect(vfs.getXattr(sup.newPath, "memory.supersedes")).toBe(oldMem.path);
     expect(mem.list({ tier: "semantic" }).length).toBe(2);
 
-    // Verify canonical MCP registry exposes all 56 tools cleanly
-    expect(MCP_TOOLS.length).toBe(56);
+    // Verify canonical MCP registry exposes all 67 tools cleanly
+    expect(MCP_TOOLS.length).toBe(67);
     const listed = (await dispatchMcpTool(vfs, "memory_list", { tier: "semantic" })) as unknown[];
     expect(listed.length).toBe(2);
   });

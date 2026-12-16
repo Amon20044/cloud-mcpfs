@@ -7,7 +7,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" /></a>
   <a href="./.env.example"><img src="https://img.shields.io/badge/Self--Hosted-BYO%20R2%2FS3%20%2B%20SQLite-f97316.svg" alt="Self-Hosted BYO R2/S3 + SQLite" /></a>
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-2025--03--26-2563eb.svg" alt="MCP 2025-03-26" /></a>
-  <a href="./docs/CAPABILITY-MATRIX.md"><img src="https://img.shields.io/badge/Tools-56%20Canonical-10b981.svg" alt="56 Canonical Tools" /></a>
+  <a href="./docs/CAPABILITY-MATRIX.md"><img src="https://img.shields.io/badge/Tools-67%20Canonical-10b981.svg" alt="67 Canonical Tools" /></a>
   <a href="./skills/cloud-mcpfs/SKILL.md"><img src="https://img.shields.io/badge/Agent%20Skill-SKILL.md-8b5cf6.svg" alt="Agent Skill Included" /></a>
 </p>
 
@@ -20,7 +20,7 @@ A persistent, Linux/POSIX-modeled cloud filesystem, resource-aware 4-layer searc
 > *The agent is permanent. Its workspace and memory are permanent. Its computer is temporary.*
 
 > **How does `cloud-mcpfs` relate to OpenAI's `mcpfs`?**
-> OpenAI's `mcpfs` maps existing MCP servers onto a read-only local Linux filesystem so bash agents can call MCP tools like shell scripts. **`cloud-mcpfs` goes the other direction**: it is the persistent, writable, versioned cloud Linux filesystem and AI Agent Drive itself (SQLite metadata plus FastCDC content-addressed chunks in your own R2/S3 bucket or local disk), exposing full file CRUD, surgical edits, O(1) CoW branches, and 4-tier AgentMemory over MCP, REST, SDKs, and FUSE3 so any disposable serverless sandbox can selectively pull only the workspace files and folders it needs.
+> OpenAI's `mcpfs` maps existing MCP servers onto a read-only local Linux filesystem so bash agents can call MCP tools like shell scripts. **`cloud-mcpfs` goes the other direction**: it is the persistent, writable, versioned cloud Linux filesystem and AI Agent Drive itself (SQLite metadata plus FastCDC content-addressed chunks in your own R2/S3 bucket or local disk), exposing full file CRUD, surgical edits, O(1) CoW branches, and 4-tier AgentMemory over MCP, SDKs, a CLI and FUSE3 so any disposable serverless sandbox can selectively pull only the workspace files and folders it needs.
 
 ---
 
@@ -36,7 +36,7 @@ Cloud-MCPFS separates logical POSIX paths from immutable content-addressed R2/S3
 
 | # | System | Status | Capabilities |
 | :-: | --- | --- | --- |
-| **01** | **Cloud File System** | **Beta** | Stable-node POSIX VFS (`inodes`/`dentries`/symlinks/hardlinks), inline `<=16 KiB` + FastCDC R2 CAS, **56 canonical tools**, surgical line & unified-diff editing (`preview_patch`/`apply_patch`), `idempotencyKey`, `expectedVersion` CAS, per-file version history, reversible trash, branch-scoped xattrs, session-isolated `SessionNavigator`, Python FUSE3 mount |
+| **01** | **Cloud File System** | **Beta** | Stable-node POSIX VFS (`inodes`/`dentries`/symlinks/hardlinks), inline `<=16 KiB` + FastCDC R2 CAS, **67 canonical tools**, surgical line & unified-diff editing (`preview_patch`/`apply_patch`), `idempotencyKey`, `expectedVersion` CAS, per-file version history, reversible trash, branch-scoped xattrs, session-isolated `SessionNavigator`, Python FUSE3 mount |
 | **02** | **Cloud Memory** | **Beta** | 4-tier `AgentMemory` (`working`, `episodic`, `semantic`, `procedural`), 4-layer parallel recall, `list`, `update`, `supersede` (xattr provenance), session CoW forks & O(1) rollback — no vector DB required |
 | **03** | **Cloud Workspace** | **Beta** | SQLite-backed workspace (a sharded Durable Object per workspace on the optional Worker template), O(1) CoW `fork`, named `snapshot`, instant `restore`, `diff`, conflict-checked 3-way `merge`, Hibernatable WS `inotify`, RBAC, audit log, grace-period GC |
 | **04** | **Cloud Computer** | **Contract / Roadmap** | Typed `ComputeProvider` interface (`@mcpfs/core`) for optional temporary Sandbox / Docker / K8s / GPU compute attached to permanent workspaces |
@@ -129,7 +129,7 @@ The gap is mostly network round trips: the engine answers metadata from SQLite i
 
 | Path | Package | Purpose |
 | --- | --- | --- |
-| `packages/core` | `@mcpfs/core` | Zero-dependency Linux VFS engine, FastCDC CAS, SQLite/DO/R2/S3/D1 adapters, resource-aware 4-layer search, `AgentMemory`, `SessionNavigator`, 56-tool MCP JSON-RPC server, Pillars 4–6 extension contracts |
+| `packages/core` | `@mcpfs/core` | Zero-dependency Linux VFS engine, FastCDC CAS, SQLite/DO/R2/S3/D1 adapters, resource-aware 4-layer search, `AgentMemory`, `SessionNavigator`, 67-tool MCP JSON-RPC server, Pillars 4–6 extension contracts |
 | `packages/worker` | `@mcpfs/worker` | Cloudflare Worker API gateway, sharded SQLite Durable Object (`McpfsWorkspace`), D1 FTS5 migration, Hibernatable WebSocket `inotify` watch |
 | `packages/sdk` | `@mcpfs/sdk` | Typed HTTP client, Node `fs.promises` adapter, `RemoteAgentMemory`, and **OpenAI / Anthropic / Vercel AI / LangChain / MCP** zero-dep adapters |
 | `packages/cli` | `@mcpfs/cli` | `mcpfs stdio` and `mcpfs serve` (MCP servers over your own SQLite and bucket), plus file commands (`mcpfs ls`, `cat --lines X:Y`, `search`, `fork`, `merge`, ...) that talk to the Worker's HTTP API |
@@ -175,7 +175,7 @@ const hits = await drive.vfs.search("plan", { mode: "balanced" });
 await drive.memory.remember({ tier: "semantic", key: "user timezone", content: "Works from UTC+05:30." });
 ```
 
-The same 56 tools, ready for each framework. Trim them with `include`, `categories` or `readOnly`, and pin them with `branch` + `lockBranch` and an `actor` (scopes, path prefixes, branches):
+The same 67 tools, ready for each framework. Trim them with `include`, `categories` or `readOnly`, and pin them with `branch` + `lockBranch` and an `actor` (scopes, path prefixes, branches):
 
 ```ts
 const tools = { readOnly: false, branch: "agent-01", lockBranch: true };
@@ -269,7 +269,7 @@ Cloud-MCPFS is pre-1.0. The engine, memory, search and MCP server are implemente
 
 ## Glama MCP Listing
 
-Explore Cloud-MCPFS on [Glama](https://glama.ai/mcp/servers/Amon20044/cloud-mcpfs) to browse all 56 tools, review the quality score, or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector).
+Explore Cloud-MCPFS on [Glama](https://glama.ai/mcp/servers/Amon20044/cloud-mcpfs) to browse all 67 tools, review the quality score, or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector).
 
 <a href="https://glama.ai/mcp/servers/Amon20044/cloud-mcpfs">
   <img width="380" height="200" src="https://glama.ai/mcp/servers/Amon20044/cloud-mcpfs/badge" alt="Cloud-MCPFS MCP server" />

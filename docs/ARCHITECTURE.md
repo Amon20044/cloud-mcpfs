@@ -35,7 +35,7 @@ flowchart TB
 
   subgraph Edge["Cloudflare Worker API Gateway (@mcpfs/worker)"]
     AUTH["Bearer Auth + RBAC ActorContext (scopes · prefixes · branches)"]
-    ROUTER["REST /v1/ws/:ws/* · Streamable HTTP /mcp · WS /watch · Edge Cache /v1/blobs/:hash"]
+    ROUTER["Streamable HTTP /mcp · WS /watch · Edge Cache /v1/blobs/:hash"]
   end
 
   subgraph Core["Sharded Workspace Durable Object (SQLite + LinuxVfsEngine)"]
@@ -132,15 +132,15 @@ flowchart LR
 
 ## 5. Single Canonical Tool Registry (Zero Adapter Duplication)
 
-Every one of the **56 canonical operations** is defined once in `packages/core/src/mcp.ts` with shared JSON Schemas and POSIX error handling. All 5 framework integrations are thin, zero-dependency projections over that single registry:
+Every one of the **67 canonical operations** is defined once in `packages/core/src/mcp.ts` with shared JSON Schemas and POSIX error handling. All 5 framework integrations are thin, zero-dependency projections over that single registry:
 
 ```
-              Canonical Registry (56 Tools in @mcpfs/core)
+              Canonical Registry (67 Tools in @mcpfs/core)
                      Shared JSON Schema + RBAC + CAS
                                    │
        ┌───────────┬───────────┬───┴───┬───────────┬───────────┐
        ▼           ▼           ▼       ▼           ▼           ▼
-    OpenAI     Anthropic   Vercel AI  LangChain  Streamable  REST / CLI
+    OpenAI     Anthropic   Vercel AI  LangChain  Streamable  CLI / FUSE
    DeepSeek      Claude       SDK     LangGraph  HTTP /mcp   Node FUSE3
 ```
 

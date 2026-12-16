@@ -45,7 +45,7 @@ How Cloud-MCPFS works:
 - Small files (<= 16 KiB) stay inline in DO SQLite (0 R2 round-trips). Larger files split via FastCDC content-defined chunking (32K/64K/256K) into immutable SHA-256 blobs in R2/S3 with grace-period GC.
 - O(1) Copy-on-Write branch forks and snapshots are 1 SQLite row. Multiple parallel agents can work on isolated branches and converge via conflict-checked 3-way merge.
 - 4-layer parallel search (L0:cwd + L1:tree + L2:optional D1 FTS5 BM25 + L3:budget-capped R2 scan) so agents do not need a vector DB just to find code or notes.
-- 56 canonical tools exposed once over Streamable HTTP /mcp, REST, CLI, Linux FUSE3, and zero-dependency adapters for OpenAI, Anthropic, Vercel AI SDK, and LangChain.
+- 67 canonical tools exposed once over Streamable HTTP /mcp, CLI, Linux FUSE3, and zero-dependency adapters for OpenAI, Anthropic, Vercel AI SDK, and LangChain.
 
 This also makes disposable serverless sandboxes much cleaner: spin up a temporary container (Cloudflare Sandbox, Docker, E2B, Modal), selectively pull only the workspace files and folders needed for that step, run tests or builds, verify checksums and commit back to Cloud-MCPFS, then destroy the container. The agent's drive and 4-tier Markdown memory stay permanent at object-storage cost.
 
@@ -108,7 +108,7 @@ Real measured numbers (live Cloudflare Edge vs raw R2 S3, zero fake estimates):
 - 4 KiB write: 94.9 ms vs 566 ms (5.96x faster)
 - 25-agent CoW fork: 83.4 ms edge / 0.026 ms local (96.15% storage saved)
 - Mid-file 128 B edit in 2 MiB: 93.14% bandwidth saved via FastCDC
-- 56 tools across MCP, OpenAI, Anthropic, Vercel AI, LangChain & Linux FUSE3
+- 67 tools across MCP, OpenAI, Anthropic, Vercel AI, LangChain & Linux FUSE3
 
 MIT licensed + includes a ready SKILL.md for your agents:
 github.com/Amon20044/cloud-mcpfs
@@ -136,7 +136,7 @@ What is inside:
 - Surgical agent editing: line-range cat, edit_lines, move_lines, copy_lines across branches, unified diff preview_patch / apply_patch, expectedVersion CAS, and idempotencyKey retry deduplication.
 - Resource-aware 4-layer parallel search (L0:cwd + L1:tree + L2:D1 FTS5 BM25 + L3:budget-capped R2 scan) with quick/balanced/deep modes and byte/time limits.
 - 4-tier AgentMemory (working, episodic, semantic, procedural) stored as plain Markdown with xattr provenance (supersede) and O(1) rollback.
-- 56 canonical tools exposed once across Streamable HTTP /mcp, REST, CLI, Linux FUSE3 mount, and zero-dependency adapters for OpenAI, Anthropic, Vercel AI SDK, and LangChain.
+- 67 canonical tools exposed once across Streamable HTTP /mcp, CLI, Linux FUSE3 mount, and zero-dependency adapters for OpenAI, Anthropic, Vercel AI SDK, and LangChain.
 
 Real live benchmarks (Cloudflare Edge vs direct R2 S3):
 - Atomic mv: 88.2 ms vs 1,164.1 ms (13.20x faster)
@@ -174,7 +174,7 @@ Some real measured benchmarks on live Cloudflare Edge vs direct R2 S3:
 - 5.96x faster 4 KiB writes (94.9 ms vs 566 ms)
 - 96.15% storage saved across 25 parallel CoW agent forks
 - 93.14% bandwidth saved on mid-file edits via FastCDC
-- 56 canonical tools working across MCP, OpenAI, Anthropic, Vercel AI SDK, LangChain, CLI, and Linux FUSE3
+- 67 canonical tools working across MCP, OpenAI, Anthropic, Vercel AI SDK, LangChain, CLI, and Linux FUSE3
 
 Full architecture, capability matrix, benchmarks, and SKILL.md are all in the repo. Would love thoughts from anyone building long-running agents or serverless sandboxes.
 ```

@@ -39,7 +39,9 @@ function blobResponse(body: ReadableStream, hash: string): Response {
  *  - POST /mcp?workspace=<ws>             -> Streamable HTTP MCP JSON-RPC 2.0
  *  - GET  /v1/blobs/:hash                 -> Direct immutable R2 blob read, tenant-wide key (bypasses DO!)
  *  - GET  /v1/ws/:workspace/blobs/:hash   -> Same, workspace-scoped key first, then the tenant-wide key
- *  - ALL  /v1/ws/:workspace/*             -> Routed to sharded McpfsWorkspace Durable Object
+ *  - GET  /v1/ws/:workspace/watch         -> WebSocket change feed from the workspace's Durable Object
+ *
+ * Every file, branch and memory operation is an MCP tool on /mcp; there is no separate REST API.
  *
  * Every route but /health needs an API key (MCPFS_API_KEYS / MCPFS_API_KEY). The key decides
  * the caller's name, scopes, path and branch limits and tenant; see gateway.ts.
@@ -60,7 +62,7 @@ export default {
           version: "1.0.0",
           status: "ok",
           engine: "Linux VFS + SQLite Durable Objects + FastCDC R2 CAS",
-          protocols: ["mcp-2025-03-26", "rest-v1", "websocket-inotify"],
+          protocols: ["mcp-2025-03-26", "websocket-inotify"],
         }),
         origin,
       );
@@ -110,11 +112,11 @@ export default {
       return withCors(Response.json({ error: "ENOENT: blob not found", code: "ENOENT" }, { status: 404 }), origin);
     }
 
-    // Route /mcp?workspace=<id> or /v1/ws/:workspace/* -> sharded Durable Object
+    // Route /mcp?workspace=<id> and the /v1/ws/:workspace/watch WebSocket -> sharded Durable Object
     let workspaceId = "default";
-    const wsMatch = url.pathname.match(/^\/v1\/ws\/([^/]+)/);
-    if (wsMatch) {
-      workspaceId = decodeURIComponent(wsMatch[1]!);
+    const watchMatch = url.pathname.match(/^\/v1\/ws\/([^/]+)\/watch$/);
+    if (watchMatch) {
+      workspaceId = decodeURIComponent(watchMatch[1]!);
     } else if (url.pathname === "/mcp") {
       workspaceId = url.searchParams.get("workspace") ?? "default";
     } else {
