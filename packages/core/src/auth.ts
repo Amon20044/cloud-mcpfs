@@ -32,8 +32,8 @@ export function assertAccess(
     });
   }
 
-  if (opts?.branch && actor.allowedBranches && actor.allowedBranches.length > 0) {
-    if (!actor.allowedBranches.includes(opts.branch)) {
+  if (opts?.branch) {
+    if (!branchAllowed(actor, opts.branch)) {
       throw new PosixError(
         "EACCES",
         `agent '${actor.agent}' is not permitted on branch '${opts.branch}'`,
@@ -42,13 +42,9 @@ export function assertAccess(
     }
   }
 
-  if (opts?.path && actor.allowedPrefixes && actor.allowedPrefixes.length > 0) {
+  if (opts?.path) {
     const norm = normalizePath(opts.path);
-    const ok = actor.allowedPrefixes.some((rawPrefix) => {
-      const p = normalizePath(rawPrefix);
-      return p === "/" || norm === p || norm.startsWith(`${p}/`);
-    });
-    if (!ok) {
+    if (!pathAllowed(actor, norm)) {
       throw new PosixError(
         "EACCES",
         `agent '${actor.agent}' is not permitted to access path`,
@@ -56,4 +52,21 @@ export function assertAccess(
       );
     }
   }
+}
+
+/** Whether the actor may see this branch: true unless it has a branch allowlist without it. */
+export function branchAllowed(actor: ActorContext, branch: string): boolean {
+  const allow = actor.allowedBranches;
+  return !allow || allow.length === 0 || allow.includes(branch);
+}
+
+/** Whether the actor may see this path: true unless it is jailed to prefixes that don't hold it. */
+export function pathAllowed(actor: ActorContext, path: string): boolean {
+  const allow = actor.allowedPrefixes;
+  if (!allow || allow.length === 0) return true;
+  const norm = normalizePath(path);
+  return allow.some((rawPrefix) => {
+    const p = normalizePath(rawPrefix);
+    return p === "/" || norm === p || norm.startsWith(`${p}/`);
+  });
 }

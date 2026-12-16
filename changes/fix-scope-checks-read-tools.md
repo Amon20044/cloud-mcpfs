@@ -1,0 +1,2 @@
+**Security:** `fs_audit` and `fs_statfs` need an admin key; before, any key could read every agent's audit trail and the workspace's file counts.
+**Security:** `fs_branches`, `fs_snapshots` and `fs_diff` follow the key's limits: a key with a branch list sees only those branches and their snapshots, `fs_diff` needs read access to both refs' branches, and a key jailed to path prefixes sees only diff entries inside them.

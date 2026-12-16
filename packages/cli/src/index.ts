@@ -51,7 +51,7 @@ Commands:
   restore <name>                Roll back branch to snapshot
   diff <from> <to>              Diff two branches or snapshots
   merge <source> [target]       Three-way path-level merge
-  statfs                        Storage & CAS deduplication stats
+  statfs                        Storage & CAS deduplication stats (admin key)
   gc [graceMs]                  Run deferred orphan garbage collection`);
 }
 
