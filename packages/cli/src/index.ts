@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { McpfsClient } from "@mcpfs/sdk";
+import { createMcpHttpHandler, serveLimitsFromEnv } from "./http.ts";
 import {
   ApiKeyAuthenticator,
   apiKeysFromEnv,
@@ -28,6 +29,9 @@ Remote/HTTP Client Env:
 Server Auth Env (serve):
   MCPFS_API_KEYS  Named keys with scopes: name:read+write:secret, viewer:read:secret2 (or a JSON array)
   MCPFS_INSECURE_NO_AUTH=1  Allow serving without keys on a non-loopback MCPFS_HOST
+  MCPFS_MAX_BODY_BYTES      Largest POST /mcp body; bigger gets 413 (default 16777216)
+  MCPFS_MAX_BATCH           Largest JSON-RPC batch; bigger is refused whole (default 100)
+  MCPFS_BATCH_CONCURRENCY   Calls from one batch run at the same time (default 8)
 
 Commands:
   ls [path]                     List directory entries (ls -l style)
@@ -62,6 +66,7 @@ async function main(): Promise<void> {
   if (cmd === "stdio") {
     loadDotEnv(".env");
     loadDotEnv(".env.local");
+    const { maxBatch, batchConcurrency } = serveLimitsFromEnv(process.env);
     const drive = createSelfHostedMcpfs();
     const actor = { agent: process.env.MCPFS_AGENT ?? "mcp-stdio", scopes: ["read", "write", "admin"] as ("read" | "write" | "admin")[] };
     const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -77,7 +82,7 @@ async function main(): Promise<void> {
       }
       try {
         // Notifications (no id) get no response; malformed messages get a JSON-RPC error.
-        const res = await drive.handleMcpMessage(body, actor);
+        const res = await drive.handleMcpMessage(body, actor, { maxBatch, batchConcurrency });
         if (res !== null) process.stdout.write(`${JSON.stringify(res)}\n`);
       } catch (err) {
         // handleMcpMessage answers bad input itself; this is a bug, so say so and keep serving.
@@ -101,64 +106,16 @@ async function main(): Promise<void> {
     const auth = new ApiKeyAuthenticator(apiKeysFromEnv(process.env));
     const warning = checkServerAuth({ host, auth, allowNoAuth: process.env.MCPFS_INSECURE_NO_AUTH === "1" });
     if (warning) console.error(`warning: ${warning}`);
+    // Bad limits stop startup here, before the drive opens.
+    const limits = serveLimitsFromEnv(process.env);
     const drive = createSelfHostedMcpfs();
-
-    const sendJson = (res: import("node:http").ServerResponse, status: number, body: unknown) => {
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(JSON.stringify(body));
-    };
-
-    const handle = async (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
-      const url = new URL(req.url ?? "/", `http://${host}:${port}`);
-      const label = req.headers["x-mcpfs-agent"];
-      const agentLabel = Array.isArray(label) ? label[0] : label;
-      // With no keys (loopback or explicit opt-in) every caller is the local operator.
-      const actor = auth.isOpen
-        ? { agent: agentLabel ?? "mcp-http", scopes: ["read", "write", "admin"] as ("read" | "write" | "admin")[] }
-        : await auth.authenticate(req.headers.authorization, agentLabel);
-      if (url.pathname === "/health") {
-        res.writeHead(200, { "content-type": "application/json" });
-        // Storage details only for authenticated callers.
-        res.end(JSON.stringify(actor ? { ok: true, mode: "self-hosted", blobBackend: drive.blobBackend, sqlitePath: drive.sqlitePath } : { ok: true }));
-        return;
-      }
-      if (!actor) {
-        res.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" });
-        res.end(JSON.stringify({ error: "Unauthorized" }));
-        return;
-      }
-      if (url.pathname === "/mcp" && req.method === "POST") {
-        const chunks: Buffer[] = [];
-        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-        let body: unknown;
-        try {
-          body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        } catch (err) {
-          sendJson(res, 400, jsonRpcParseError(err instanceof Error ? err.message : undefined));
-          return;
-        }
-        const out = await drive.handleMcpMessage(body, actor);
-        if (out === null) {
-          // Only notifications: nothing to answer (MCP Streamable HTTP uses 202 Accepted).
-          res.writeHead(202);
-          res.end();
-          return;
-        }
-        sendJson(res, 200, out);
-        return;
-      }
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "Not found. Use GET /health or POST /mcp" }));
-    };
-
-    const server = createServer((req, res) => {
-      // One bad request must never stop the server: every failure becomes a response.
-      handle(req, res).catch((err) => {
-        console.error(`mcpfs serve: internal error: ${err instanceof Error ? err.stack : String(err)}`);
-        if (!res.headersSent) sendJson(res, 500, { error: "Internal error" });
-        else res.destroy();
-      });
+    const handler = createMcpHttpHandler({ drive, auth, ...limits });
+    // A rejection that escapes some other code path is logged, not fatal, so a bug
+    // elsewhere cannot silently take the drive down.
+    process.on("unhandledRejection", (err) => {
+      console.error(`mcpfs serve: unhandled rejection: ${err instanceof Error ? err.stack : String(err)}`);
     });
+    const server = createServer((req, res) => void handler(req, res));
 
     server.listen(port, host, () => {
       console.error(`Cloud-MCPFS self-hosted MCP server listening on http://${host}:${port}/mcp (blobs: ${drive.blobBackend}, sqlite: ${drive.sqlitePath})`);

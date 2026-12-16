@@ -7,10 +7,12 @@ export default defineConfig({
   resolve: {
     // Tests always run against package sources, so `pnpm test` needs no build first
     // and a test never mixes `src` and `dist` copies of the same class.
-    alias: {
-      "@mcpfs/core": src("./packages/core/src/index.ts"),
-      "@mcpfs/sdk": src("./packages/sdk/src/index.ts"),
-    },
+    // Exact matches, so `@mcpfs/sdk/node` is not read as a path under `@mcpfs/sdk`.
+    alias: [
+      { find: /^@mcpfs\/core$/, replacement: src("./packages/core/src/index.ts") },
+      { find: /^@mcpfs\/sdk$/, replacement: src("./packages/sdk/src/index.ts") },
+      { find: /^@mcpfs\/sdk\/node$/, replacement: src("./packages/sdk/src/self-hosted.ts") },
+    ],
   },
   test: {
     environment: "node",
