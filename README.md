@@ -234,6 +234,8 @@ MCPFS_HOST=0.0.0.0 MCPFS_API_KEYS="ci:read+write:<secret-16+-chars>, viewer:read
 
 Clients send `Authorization: Bearer <secret>`; each key's name becomes the agent in the audit log and its scopes decide what it may do. `MCPFS_API_KEY` alone still works as one key with every scope. Examples [10](./examples/10-mcp-stdio-client.ts) and [11](./examples/11-mcp-http-serve.ts) connect the official MCP client to each server.
 
+One request can't take the server down or fill its memory. A body over `MCPFS_MAX_BODY_BYTES` (16 MiB) gets `413`, a batch over `MCPFS_MAX_BATCH` (100 calls) is refused whole, and a batch runs `MCPFS_BATCH_CONCURRENCY` (8) calls at a time.
+
 ### 3. Optional: Deploy on Your Own Cloudflare Account (`packages/worker`)
 
 `packages/worker` is a deployment template: a Worker in front of one SQLite Durable Object per workspace, chunks in R2, and optional D1 FTS5.
