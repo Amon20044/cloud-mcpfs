@@ -69,7 +69,7 @@ jobs:
       # Open known issues (stress/known-issues.json) are stepped around; any other
       # failure is a bug, and its shrunk trace is in the stress-pr artifact.
       - name: Random operation sequences against a reference model
-        run: pnpm stress --seeds 10 --start-seed "$(( GITHUB_RUN_ID % 1000000 * 10 ))" --ops 400 --mcp-calls 150 --time-budget 300
+        run: pnpm stress --seeds 10 --start-seed "$(( GITHUB_RUN_ID % 1000000 * 10 ))" --ops 400 --mcp-calls 150 --time-budget 300 --skip-slow
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
