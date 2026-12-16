@@ -44,11 +44,11 @@ jobs:
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
         with:
           version: 11.21.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -83,13 +83,13 @@ jobs:
             echo "Add the secrets CLOUDFLARE_API_TOKEN (Workers Scripts:Edit, R2:Edit) and CLOUDFLARE_ACCOUNT_ID"
             echo "to this environment, then run the workflow again."
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: env.HAS_CF_SECRETS == 'true'
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         if: env.HAS_CF_SECRETS == 'true'
         with:
           version: 11.21.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: env.HAS_CF_SECRETS == 'true'
         with:
           node-version: 22
