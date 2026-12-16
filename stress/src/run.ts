@@ -17,6 +17,8 @@
  *   --mcp-calls N        MCP protocol fuzz calls per seed (default 150)
  *   --avoid open|none    step around open known issues (default open) or hunt them (none)
  *   --time-budget SEC    stop starting new seeds after SEC seconds (default: unlimited)
+ *   --skip-slow          leave out checks that take minutes per seed (fork chains 200+ deep,
+ *                        trees 60+ folders deep); the per-PR job uses this, the nightly soak runs everything
  *   --shrink-budget SEC  time allowed to shrink each failing trace (default 30)
  *   --out DIR            write report.json, summary.md and traces/ (default stress/out)
  *   --replay FILE        replay a saved trace and report whether it still fails
@@ -65,8 +67,12 @@ function parseArgs(argv: string[]) {
     shrinkBudgetMs: num("shrink-budget", 30) * 1000,
     out: get("out") ?? join(HERE, "..", "out"),
     replay: get("replay"),
+    skipSlow: argv.includes("--skip-slow"),
   };
 }
+
+/** Checks that make a seed take minutes rather than seconds: fork chains 256 deep and trees 60+ folders deep make every later whole-tree check slow. */
+const SLOW_FEATURES: (keyof Features)[] = ["deepForks", "deepPaths"];
 
 function loadKnownIssues(): Record<string, KnownIssue> {
   return JSON.parse(readFileSync(join(HERE, "..", "known-issues.json"), "utf8")).issues;
@@ -160,6 +166,7 @@ async function main() {
   const openIds = Object.entries(issues).filter(([, i]) => i.status === "open").map(([id]) => id);
   const avoided = args.avoid === "open" ? openIds : [];
   const features = featuresAvoiding(issues, avoided);
+  if (args.skipSlow) for (const k of SLOW_FEATURES) features[k] = false;
   mkdirSync(join(args.out, "traces"), { recursive: true });
 
   if (args.replay) {
@@ -169,7 +176,7 @@ async function main() {
     process.exit(f ? 1 : 0);
   }
 
-  console.log(`cloud-mcpfs stress: seeds ${args.startSeed}..${args.startSeed + args.seeds - 1}, ${args.ops} ops + ${args.mcpCalls} MCP calls each, mode ${args.avoid === "open" ? `pr (avoiding ${avoided.join(", ") || "nothing"})` : "hunt"}`);
+  console.log(`cloud-mcpfs stress: seeds ${args.startSeed}..${args.startSeed + args.seeds - 1}, ${args.ops} ops + ${args.mcpCalls} MCP calls each, mode ${args.avoid === "open" ? `pr (avoiding ${avoided.join(", ") || "nothing"})` : "hunt"}${args.skipSlow ? `, skipping slow checks (${SLOW_FEATURES.join(", ")})` : ""}`);
   const started = Date.now();
   const failures: Failure[] = [];
   const internal = new Map<string, number>();
