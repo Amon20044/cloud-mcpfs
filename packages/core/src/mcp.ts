@@ -792,6 +792,34 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
 ];
 
+/** Default cap on the number of calls in one JSON-RPC batch. */
+export const DEFAULT_MCP_MAX_BATCH = 100;
+/** Default number of calls from one batch that run at the same time. */
+export const DEFAULT_MCP_BATCH_CONCURRENCY = 8;
+
+/** Limits a transport applies to one incoming JSON-RPC message. */
+export interface McpMessageLimits {
+  /** Largest batch accepted; a bigger one is refused whole with -32600. Default 100. */
+  maxBatch?: number;
+  /** Calls from one batch in flight at once; results keep the batch order. Default 8. */
+  batchConcurrency?: number;
+}
+
+/** Runs fn over items with at most `limit` calls pending, keeping results in input order. */
+async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i] as T);
+    }
+  };
+  const n = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
+  await Promise.all(Array.from({ length: n }, worker));
+  return out;
+}
+
 /** JSON-RPC 2.0 error codes used before a request reaches a method. */
 export const JSONRPC_PARSE_ERROR = -32700;
 export const JSONRPC_INVALID_REQUEST = -32600;
@@ -856,6 +884,7 @@ export async function handleMcpMessage(
   vfs: LinuxVfsEngine,
   body: unknown,
   actor?: ActorContext,
+  limits: McpMessageLimits = {},
 ): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
   const one = async (msg: unknown): Promise<JsonRpcResponse | null> => {
     const bad = invalidRequest(msg);
@@ -867,7 +896,13 @@ export async function handleMcpMessage(
   };
   if (Array.isArray(body)) {
     if (body.length === 0) return rpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request: empty batch");
-    const out = (await Promise.all(body.map(one))).filter((r): r is JsonRpcResponse => r !== null);
+    const maxBatch = limits.maxBatch ?? DEFAULT_MCP_MAX_BATCH;
+    if (body.length > maxBatch) {
+      // Refuse the whole batch before running any of it, so a huge batch costs nothing.
+      return rpcError(null, JSONRPC_INVALID_REQUEST, `Invalid Request: batch of ${body.length} exceeds the limit of ${maxBatch}`);
+    }
+    const results = await mapBounded(body, limits.batchConcurrency ?? DEFAULT_MCP_BATCH_CONCURRENCY, one);
+    const out = results.filter((r): r is JsonRpcResponse => r !== null);
     return out.length > 0 ? out : null;
   }
   return one(body);
