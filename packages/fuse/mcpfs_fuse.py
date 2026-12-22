@@ -19,7 +19,6 @@ import argparse
 import base64
 import errno
 import os
-import stat as stat_mod
 import time
 import urllib.error
 import json

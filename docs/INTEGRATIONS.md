@@ -35,7 +35,7 @@ export function openWorkspace(config) {
 
 Check `drive.blobBackend === 'r2-s3'` before writes. This confirms selection only. Verify a file larger than the inline threshold by closing and reopening the drive and comparing the bytes. The default inline threshold is 16 KiB. A short note may never exercise the bucket. Keep the metadata directory persistent, back it up along with the bucket and call `drive.close()` at shutdown. A new bucket setting does not move data from an old one.
 
-For Amazon S3 supply the regional HTTPS endpoint without a bucket suffix, the bucket and the actual AWS region. The 0.1.0 HTTP store takes an access key and secret and builds path-style requests. It has no session-token field or automatic instance-role refresh. For EC2 roles, pass an application-managed `blobs` implementation backed by your approved AWS SDK client. Its methods must implement [BlobStore](../packages/core/src/storage.ts), including conditional creation and missing-key behavior. Avoid permanent access keys on an instance. Keep ordinary callers away from blob keys and cleanup operations.
+For Amazon S3 supply the regional HTTPS endpoint without a bucket suffix, the bucket and the actual AWS region. The 0.1.1 HTTP store takes an access key and secret and builds path-style requests. It has no session-token field or automatic instance-role refresh. For EC2 roles, pass an application-managed `blobs` implementation backed by your approved AWS SDK client. Its methods must implement [BlobStore](../packages/core/src/storage.ts), including conditional creation and missing-key behavior. Avoid permanent access keys on an instance. Keep ordinary callers away from blob keys and cleanup operations.
 
 ## Worker with a Durable Object and an existing R2 binding
 
@@ -62,7 +62,7 @@ The [Worker source](../packages/worker/src/workspace-do.ts) also shows the optio
 An agent's notes and drafts live on its drive. A user's original file can stay in BrineVault with separate permission to search and cite it. Your existing application database links a record to that original. Neither PostgreSQL nor MongoDB implements the internal Cloud-MCPFS catalog in this version.
 
 ```sh
-npm install cloud-mcpfs@0.1.0 brinevault@0.1.0
+npm install cloud-mcpfs@0.1.1 brinevault@0.1.0
 node node_modules/brinevault/examples/coral/agent.mjs
 ```
 

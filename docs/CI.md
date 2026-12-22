@@ -17,12 +17,12 @@ The aggregate `ci` check requires the npm package job. Maintainers can require t
 
 ## Reproduce the public artifact
 
-Start with a clean checkout. Use the repository's pinned pnpm version, a patched Node release from the CI matrix and a clean `dist` directory. Use Node 26.15.1 and npm 11.21.3 for the original 0.1.0 pack environment.
+Start with a clean checkout. Use the repository's pinned pnpm version, a patched Node release from the CI matrix and a clean `dist` directory. Use Node 26.15.1 and npm 11.21.3 for the 0.1.1 pack environment.
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm check
-node scripts/ci/check-release-version.mjs v0.1.0
+node scripts/ci/check-release-version.mjs v0.1.1
 node release/build.mjs
 node scripts/ci/check-tarballs.mjs dist
 node release/smoke.mjs dist
@@ -30,7 +30,7 @@ node release/smoke.mjs dist
 
 The [builder](../release/build.mjs) checks the compiler and declaration package versions, compiles the core, SDK and CLI into one ESM tree, rewrites workspace imports and packs the public manifest, declarations, source, license and README. The smoke test installs the archive offline with lifecycle scripts disabled. It checks branch isolation, reopening a file larger than the inline threshold, the tool count, the MCP version, stdio and loopback HTTP. The published package has no runtime dependencies.
 
-Review the exact tarball with `npm publish --dry-run --ignore-scripts ./dist/cloud-mcpfs-0.1.0.tgz`. After release compare the tested archive's SHA-512 integrity against `npm view cloud-mcpfs@0.1.0 dist.integrity`. Version numbers are immutable. Corrections to the package require a new version.
+Review the exact tarball with `npm publish --dry-run --ignore-scripts ./dist/cloud-mcpfs-0.1.1.tgz`. After release compare the tested archive's SHA-512 integrity against `npm view cloud-mcpfs@0.1.1 dist.integrity`. Version numbers are immutable. Corrections to the package require a new version.
 
 ## Release controls
 

@@ -3,7 +3,7 @@
 Install one public package with its SDK, filesystem engine and `mcpfs` executable. Use a patched Node.js version with built-in SQLite, at least 22.13.0. The package uses ES modules.
 
 ```sh
-npm install cloud-mcpfs@0.1.0
+npm install cloud-mcpfs@0.1.1
 ```
 
 ## Desktop MCP over stdio

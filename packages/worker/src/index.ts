@@ -113,7 +113,7 @@ export default {
     }
 
     // Route /mcp?workspace=<id> and the /v1/ws/:workspace/watch WebSocket -> sharded Durable Object
-    let workspaceId = "default";
+    let workspaceId: string;
     const watchMatch = url.pathname.match(/^\/v1\/ws\/([^/]+)\/watch$/);
     if (watchMatch) {
       workspaceId = decodeURIComponent(watchMatch[1]!);

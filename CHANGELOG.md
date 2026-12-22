@@ -5,11 +5,17 @@ All notable changes to this project are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Changes that are merged but not yet released live as one small file per PR in
-[`changes/`](./changes/README.md); `pnpm changelog <version>` folds them in here.
+[`changes/`](https://github.com/Amon20044/cloud-mcpfs/blob/main/changes/README.md); `pnpm changelog <version>` folds them in here.
 
 ## Unreleased
 
 See `changes/` for notes not yet released.
+
+## 0.1.1 - 2026-12-22
+
+- Prevent CLI and server diagnostics from printing invalid configuration, remote error details or stack traces. Authentication failures still return useful status codes.
+- Normalize trailing slashes in endpoint and memory paths with a single backwards scan.
+- Include the agent index, MCP setup, FAQ, database and object-store guides in the public package. Add permission and diagnostic regression checks.
 
 ## 0.1.0 - 2026-12-22
 

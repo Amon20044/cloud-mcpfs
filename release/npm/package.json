@@ -1,6 +1,6 @@
 {
   "name": "cloud-mcpfs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A persistent filesystem and memory for AI agents, with an MCP server, Node.js SDK, copy-on-write branches and SQLite with optional R2 or S3.",
   "type": "module",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "./package.json": "./package.json"
   },
   "bin": { "mcpfs": "./dist/cli/index.js" },
-  "files": ["dist", "src", "README.md", "LICENSE"],
+  "files": ["dist", "src", "README.md", "LICENSE", "llms.txt", "llms-install.md", "docs", "CHANGELOG.md"],
   "keywords": ["mcp", "model-context-protocol", "ai-agents", "agent-memory", "filesystem", "copy-on-write", "sqlite", "fts5", "cloudflare-r2", "s3", "self-hosted"],
   "publishConfig": { "access": "public" }
 }

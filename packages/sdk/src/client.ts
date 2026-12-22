@@ -1,4 +1,5 @@
 import {
+  stripTrailingSlashes,
   McpInvalidParamsError,
   POSIX_ERRNO,
   PosixError,
@@ -53,7 +54,7 @@ export class McpfsClient {
   private readonly fetchFn: typeof fetch;
 
   constructor(opts: McpfsClientOptions) {
-    this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
+    this.baseUrl = stripTrailingSlashes(opts.baseUrl);
     this.workspace = opts.workspace ?? "default";
     this.defaultBranch = opts.branch ?? "main";
     this.apiKey = opts.apiKey;

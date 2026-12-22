@@ -33,7 +33,13 @@ for(const pkg of ['core','sdk','cli']){
   }
 }
 writeFileSync(join(out,'src/index.ts'),'export * from "./sdk/index.js";\nexport * from "./sdk/self-hosted.js";\n')
-copyFileSync('LICENSE',join(out,'LICENSE'))
+for(const file of ['LICENSE','llms.txt','llms-install.md','CHANGELOG.md']) copyFileSync(file,join(out,file))
+mkdirSync(join(out,'docs'))
+for(const file of ['QUICKSTART.md','FAQ.md','INTEGRATIONS.md','AGENT-MEMORY.md','CAPABILITY-MATRIX.md']){
+  const source=read(join('docs',file))
+  const linked=source.replace(/\]\(\.\.\/([^)]+)\)/g,(_,path)=>'](https://github.com/Amon20044/cloud-mcpfs/blob/main/'+path+')')
+  writeFileSync(join(out,'docs',file),linked)
+}
 for(const file of ['package.json','README.md']) copyFileSync('release/npm/'+file,join(out,file))
 const config={extends:'../../tsconfig.base.json',compilerOptions:{
   module:'NodeNext',moduleResolution:'NodeNext',rootDir:'src',outDir:'dist',

@@ -1,3 +1,4 @@
+import { stripTrailingSlashes } from "./path.ts";
 import { sha256Hex, toHex } from "./cdc.ts";
 
 /**
@@ -320,7 +321,7 @@ export class S3HttpBlobStore implements BlobStore {
   constructor(cfg: S3BlobStoreConfig) {
     this.cfg = {
       ...cfg,
-      endpoint: cfg.endpoint.replace(/\/+$/, ""),
+      endpoint: stripTrailingSlashes(cfg.endpoint),
       region: cfg.region ?? "auto",
     };
   }

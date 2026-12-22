@@ -84,9 +84,8 @@ async function main(): Promise<void> {
         // Notifications (no id) get no response; malformed messages get a JSON-RPC error.
         const res = await drive.handleMcpMessage(body, actor, { maxBatch, batchConcurrency });
         if (res !== null) process.stdout.write(`${JSON.stringify(res)}\n`);
-      } catch (err) {
-        // handleMcpMessage answers bad input itself; this is a bug, so say so and keep serving.
-        process.stderr.write(`mcpfs stdio: internal error: ${err instanceof Error ? err.stack : String(err)}\n`);
+      } catch {
+        process.stderr.write("mcpfs stdio: internal error\n");
         process.stdout.write(
           `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } })}\n`,
         );
@@ -112,8 +111,8 @@ async function main(): Promise<void> {
     const handler = createMcpHttpHandler({ drive, auth, ...limits });
     // A rejection that escapes some other code path is logged, not fatal, so a bug
     // elsewhere cannot silently take the drive down.
-    process.on("unhandledRejection", (err) => {
-      console.error(`mcpfs serve: unhandled rejection: ${err instanceof Error ? err.stack : String(err)}`);
+    process.on("unhandledRejection", () => {
+      console.error("mcpfs serve: unhandled rejection");
     });
     const server = createServer((req, res) => void handler(req, res));
 
@@ -246,13 +245,28 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(await client.gc(args[1] ? Number(args[1]) : undefined), null, 2));
       break;
     default:
-      console.error(`Unknown command: ${cmd}`);
+      console.error("Unknown command");
       usage();
       process.exit(1);
   }
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  // Keep diagnostic categories, never an arbitrary remote response, argument or stack.
+  const message = err instanceof Error ? err.message : "";
+  const status = /^MCPFS HTTP ([1-5][0-9]{2})\b/.exec(message);
+  if (message.startsWith("invalid API key config:")) {
+    console.error("Invalid MCPFS_API_KEYS or MCPFS_API_KEY configuration.");
+  } else if (message.startsWith("refusing to listen on ")) {
+    console.error(process.env.MCPFS_HOST === "0.0.0.0"
+      ? "refusing to listen on 0.0.0.0 without an API key"
+      : "refusing to listen on a non-loopback host without an API key");
+  } else if (status) {
+    console.error("MCPFS HTTP", Number(status[1]));
+  } else {
+    const code = ["EACCES", "EAGAIN", "ENOENT", "EEXIST", "ENOTDIR", "EINVAL", "EISDIR", "EIO"]
+      .find((value) => message.startsWith(value + ":"));
+    console.error(code ?? "MCPFS command failed. Check the command, permissions and server configuration.");
+  }
   process.exit(1);
 });

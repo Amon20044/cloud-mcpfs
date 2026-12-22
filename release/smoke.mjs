@@ -3,7 +3,8 @@
 // and runs each package once: the engine, the SDK's self-hosted drive and client, and the
 // `mcpfs` bin (stdio tools/list, then `serve` driven by the CLI's file commands).
 // Usage: node release/smoke.mjs dist
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -41,6 +42,10 @@ const manifest=JSON.parse(await (await import("node:fs/promises")).readFile("nod
 assert.equal((await drive.handleMcp({jsonrpc:"2.0", id:1, method:"initialize"})).result.serverInfo.version, manifest.version);
 assert.equal(manifest.dependencies, undefined);
 assert.equal(manifest.optionalDependencies, undefined);
+for(const file of ["llms.txt","llms-install.md","docs/QUICKSTART.md","docs/INTEGRATIONS.md","docs/FAQ.md"]){
+  const text=await (await import("node:fs/promises")).readFile("node_modules/cloud-mcpfs/"+file,"utf8");
+  assert.ok(text.includes("cloud-mcpfs"),file);
+}
 await drive.vfs.writeFile("/board/a", "original", { createParents: true });
 drive.vfs.fork("main","edit");
 await drive.vfs.writeFile("/board/a","revision",{ branch:"edit" });
@@ -66,6 +71,17 @@ console.log("core, SDK, 67 tools, branch isolation, disk reopen ok");
 `,
   );
   process.stdout.write(node(["smoke.mjs"]));
+
+  const marker = randomUUID();
+  const rejected = spawnSync(process.execPath, [bin, "serve"], {
+    cwd: dir, timeout: 5000, encoding: "utf8",
+    env: { ...cleanEnv, MCPFS_SQLITE_PATH: ":memory:", MCPFS_API_KEYS: marker },
+  });
+  if (rejected.status !== 1 || !rejected.stderr.includes("MCPFS_API_KEYS") ||
+      (rejected.stdout + rejected.stderr).includes(marker.slice(0, 12))) {
+    throw Error("CLI must reject malformed credentials without reflecting their contents");
+  }
+  console.log("cli private diagnostics ok");
 
   const list = node([bin, "stdio"], {
     input: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',

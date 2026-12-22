@@ -1,4 +1,5 @@
 import {
+  stripTrailingSlashes,
   dispatchMcpTool,
   LinuxVfsEngine,
   MCP_TOOLS,
@@ -234,7 +235,7 @@ export function toMcpServerConfig(opts: {
   agent?: string;
   serverName?: string;
 }) {
-  const url = `${opts.baseUrl.replace(/\/+$/, "")}/mcp?workspace=${encodeURIComponent(opts.workspace)}`;
+  const url = `${stripTrailingSlashes(opts.baseUrl)}/mcp?workspace=${encodeURIComponent(opts.workspace)}`;
   const headers: Record<string, string> = {};
   if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
   if (opts.agent) headers["x-mcpfs-agent"] = opts.agent;

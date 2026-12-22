@@ -268,7 +268,10 @@ async function main() {
     md.push("| Seed | Finding | Op | Shrunk trace | Known issue |");
     md.push("| --- | --- | --- | --- | --- |");
     for (const f of failures) {
-      md.push(`| ${f.seed} | ${f.kind}: ${f.message.replace(/\|/g, "\\|").slice(0, 160)} | \`${opSummary(f.op).slice(0, 80)}\` | ${f.shrunkTrace ? `${f.shrunkTrace.length} ops` : "n/a"} | ${f.attributedTo ?? "**new**"} |`);
+      // Keep full detail in the private JSON trace. Only plain text enters a Markdown table.
+      const message = f.message.slice(0, 160).replace(/[^a-zA-Z0-9 .,:(?)/=_+-]/g, " ");
+      const operation = opSummary(f.op).slice(0, 80).replace(/[^a-zA-Z0-9 .,:(?)/=_+-]/g, " ");
+      md.push(`| ${f.seed} | ${f.kind}: ${message} | ${operation} | ${f.shrunkTrace ? `${f.shrunkTrace.length} ops` : "n/a"} | ${f.attributedTo ?? "**new**"} |`);
     }
     md.push("");
     md.push("Replay one with `node --experimental-strip-types stress/src/run.ts --replay stress/out/traces/seed-<seed>.json` (traces are in the workflow artifact).");

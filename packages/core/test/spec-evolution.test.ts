@@ -101,7 +101,7 @@ describe("Cloud-MCPFS spec evolution (idempotency, patches, versions, trash, xat
   });
 
   it("tracks checksums, per-file version history, non-destructive restoreVersion, reversible trash (GC-safe), and branch-scoped xattrs", async () => {
-    const { vfs, blobs } = makeVfs();
+    const { vfs } = makeVfs();
     const bigV1 = "A".repeat(24 * 1024); // >16KiB -> R2 CAS
     await vfs.writeFile("/doc.txt", bigV1, { createParents: true });
     await vfs.writeFile("/doc.txt", "version-2-inline");

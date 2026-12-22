@@ -6,7 +6,7 @@ TypeScript SDK for Cloud MCPFS, a persistent, versioned filesystem and memory fo
 - `cloud-mcpfs/sdk`: `McpfsClient` and `RemoteAgentMemory` talk to a running server (`mcpfs serve` or your Cloudflare Worker) over MCP, plus a Node `fs.promises`-style adapter.
 
 ```bash
-npm install cloud-mcpfs@0.1.0
+npm install cloud-mcpfs@0.1.1
 ```
 
 ```ts

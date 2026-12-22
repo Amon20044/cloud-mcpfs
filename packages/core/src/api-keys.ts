@@ -37,13 +37,15 @@ function fail(msg: string): never {
 }
 
 function checkEntry(e: ApiKeyEntry): ApiKeyEntry {
-  if (!NAME_RE.test(e.name)) fail(`name '${e.name}' must be 1-64 letters, digits, '.', '_' or '-'`);
-  if (typeof e.key !== "string" || e.key.length < MIN_API_KEY_LENGTH) {
-    fail(`key '${e.name}' must be at least ${MIN_API_KEY_LENGTH} characters`);
+  if (!e || typeof e.name !== "string" || !NAME_RE.test(e.name)) {
+    fail("name must be 1-64 letters, digits, '.', '_' or '-'");
   }
-  if (!Array.isArray(e.scopes) || e.scopes.length === 0) fail(`key '${e.name}' needs at least one scope`);
-  if (e.tenant !== undefined && (typeof e.tenant !== "string" || !e.tenant)) fail(`key '${e.name}' has an empty tenant`);
-  for (const s of e.scopes) if (!SCOPES.includes(s)) fail(`key '${e.name}' has unknown scope '${s}'`);
+  if (typeof e.key !== "string" || e.key.length < MIN_API_KEY_LENGTH) {
+    fail(`a key must be at least ${MIN_API_KEY_LENGTH} characters`);
+  }
+  if (!Array.isArray(e.scopes) || e.scopes.length === 0) fail("a key needs at least one scope");
+  if (e.tenant !== undefined && (typeof e.tenant !== "string" || !e.tenant)) fail("a key has an empty tenant");
+  for (const s of e.scopes) if (!SCOPES.includes(s)) fail("a key has an unknown scope");
   return {
     name: e.name,
     key: e.key,
@@ -82,7 +84,7 @@ export function parseApiKeys(spec: string): ApiKeyEntry[] {
       .map((part) => {
         const first = part.indexOf(":");
         const second = part.indexOf(":", first + 1);
-        if (first < 0 || second < 0) fail(`'${part.slice(0, 24)}…' is not name:scopes:key`);
+        if (first < 0 || second < 0) fail("expected name:scopes:key");
         return checkEntry({
           name: part.slice(0, first),
           scopes: part.slice(first + 1, second).split("+").map((s) => s.trim()) as ApiScope[],
@@ -93,8 +95,8 @@ export function parseApiKeys(spec: string): ApiKeyEntry[] {
   const names = new Set<string>();
   const keys = new Set<string>();
   for (const e of entries) {
-    if (names.has(e.name)) fail(`duplicate key name '${e.name}'`);
-    if (keys.has(e.key)) fail(`key '${e.name}' reuses another key's secret`);
+    if (names.has(e.name)) fail("duplicate key name");
+    if (keys.has(e.key)) fail("a key reuses another key's secret");
     names.add(e.name);
     keys.add(e.key);
   }

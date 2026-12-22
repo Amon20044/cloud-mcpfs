@@ -5,7 +5,7 @@ Use Cloud-MCPFS to keep a personal assistant's notes, drafts and working files a
 Use a patched Node.js version with built-in SQLite, at least 22.13.0. These examples use ES modules. Work in a new directory under a private operating system account. No model API, bucket, repository clone or cloud account is required.
 
 ```sh
-npm install cloud-mcpfs@0.1.0
+npm install cloud-mcpfs@0.1.1
 ```
 
 ## Save a note across restarts

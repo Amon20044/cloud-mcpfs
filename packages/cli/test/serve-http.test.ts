@@ -139,7 +139,7 @@ describe("mcpfs serve request handler", () => {
     const r = await s.post(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "boom" }));
     expect(r.status).toBe(500);
     expect(r.body).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } });
-    expect(s.logs.join("\n")).toMatch(/internal error/);
+    expect(s.logs).toEqual(["mcpfs serve: internal error"]);
     expect((await s.post(JSON.stringify(ping(2)))).status).toBe(200);
   });
 

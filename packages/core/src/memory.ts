@@ -1,5 +1,5 @@
 import { DEFAULT_MEMORY_LAYOUT, type MemoryLayoutConfig } from "./config.ts";
-import { joinPath, normalizePath } from "./path.ts";
+import { joinPath, normalizePath, stripTrailingSlashes } from "./path.ts";
 import { PosixError, type ActorContext, type MergeResult, type SnapshotInfo } from "./posix.ts";
 import type { LayeredSearchResult } from "./search.ts";
 import type { LinuxVfsEngine, XattrWrite } from "./vfs.ts";
@@ -102,7 +102,7 @@ export class AgentMemory {
 
   constructor(vfs: LinuxVfsEngine, opts?: { layout?: Partial<MemoryLayoutConfig>; defaultBranch?: string }) {
     this.vfs = vfs;
-    const rootDir = (opts?.layout?.rootDir ?? vfs.config.memory.rootDir ?? DEFAULT_MEMORY_LAYOUT.rootDir).replace(/\/+$/, "");
+    const rootDir = stripTrailingSlashes(opts?.layout?.rootDir ?? vfs.config.memory.rootDir ?? DEFAULT_MEMORY_LAYOUT.rootDir);
     this.layout = {
       rootDir,
       episodicDir: opts?.layout?.episodicDir ?? vfs.config.memory.episodicDir ?? `${rootDir}/episodic`,

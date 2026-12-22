@@ -12,7 +12,7 @@ A personal assistant can reopen its notes after a restart. A coding agent can tr
 
 ## Which package do I install?
 
-Run `npm install cloud-mcpfs@0.1.0`. The SDK, core and CLI ship together. The repository's scoped workspace names are internal. Use the [npm import table](../README.md#which-interface-should-i-use). The Cloudflare Worker and Python FUSE bridge are separate source projects.
+Run `npm install cloud-mcpfs@0.1.1`. The SDK, core and CLI ship together. The repository's scoped workspace names are internal. Use the [npm import table](../README.md#which-interface-should-i-use). The Cloudflare Worker and Python FUSE bridge are separate source projects.
 
 ## Does a personal agent need an API key?
 
@@ -64,4 +64,4 @@ The default forget operation moves the file to trash. Permanent removal, old ver
 
 ## Is it ready for production?
 
-Version 0.1.0 is an early release. Exercise restart, permission boundaries, competing edits, restore and data loss handling with your own workload before rollout. Review [the capability matrix](CAPABILITY-MATRIX.md) and [known-issue register](../stress/known-issues.json). Use an encrypted volume, private buckets and TLS. Keep an independently recoverable backup.
+Version 0.1.1 is an early release. Exercise restart, permission boundaries, competing edits, restore and data loss handling with your own workload before rollout. Review [the capability matrix](CAPABILITY-MATRIX.md) and [known-issue register](../stress/known-issues.json). Use an encrypted volume, private buckets and TLS. Keep an independently recoverable backup.

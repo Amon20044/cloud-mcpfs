@@ -1,3 +1,4 @@
+import { stripTrailingSlashes } from "./path.ts";
 import { CDC_AVG_SIZE, CDC_MAX_SIZE, CDC_MIN_SIZE } from "./cdc.ts";
 import { INLINE_THRESHOLD_BYTES, SYMLOOP_MAX } from "./posix.ts";
 
@@ -93,7 +94,7 @@ export function resolveMcpfsConfig(overrides?: PartialMcpfsConfig): McpfsConfig 
     );
   }
   const rootDir = overrides?.memory?.rootDir ?? DEFAULT_MEMORY_LAYOUT.rootDir;
-  const cleanRoot = rootDir.replace(/\/+$/, "") || "/memory";
+  const cleanRoot = stripTrailingSlashes(rootDir) || "/memory";
   return {
     defaultBranch: overrides?.defaultBranch ?? DEFAULT_MCPFS_CONFIG.defaultBranch,
     tenantId: overrides?.tenantId ?? DEFAULT_MCPFS_CONFIG.tenantId,

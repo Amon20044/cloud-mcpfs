@@ -160,8 +160,8 @@ export function createMcpHttpHandler(opts: McpHttpOptions): (req: IncomingMessag
   return async (req, res) => {
     try {
       await handle(req, res);
-    } catch (err) {
-      log(`mcpfs serve: internal error: ${err instanceof Error ? err.stack : String(err)}`);
+    } catch {
+      log("mcpfs serve: internal error");
       if (!res.headersSent) {
         sendJson(res, 500, { jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } });
       } else {
