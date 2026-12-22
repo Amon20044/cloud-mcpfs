@@ -10,3 +10,7 @@ Changes that are merged but not yet released live as one small file per PR in
 ## Unreleased
 
 See `changes/` for notes not yet released.
+
+## 0.1.0 - 2026-12-22
+
+First combined npm release. Install `cloud-mcpfs@0.1.0` for the Node drive, remote SDK, filesystem core and `mcpfs` CLI. Includes declarations, source, 67 MCP tools and no third-party runtime dependencies. [Start here](docs/QUICKSTART.md).

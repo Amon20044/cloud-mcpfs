@@ -44,15 +44,15 @@ jobs:
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.21.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: '22.24.0'
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       # The Worker imports @cloud-mcpfs/core through its built types.
       - run: pnpm --filter @cloud-mcpfs/core build
       - run: pnpm --filter @cloud-mcpfs/worker typecheck
@@ -83,19 +83,19 @@ jobs:
             echo "Add the secrets CLOUDFLARE_API_TOKEN (Workers Scripts:Edit, R2:Edit) and CLOUDFLARE_ACCOUNT_ID"
             echo "to this environment, then run the workflow again."
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.HAS_CF_SECRETS == 'true'
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: env.HAS_CF_SECRETS == 'true'
         with:
           version: 11.21.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: env.HAS_CF_SECRETS == 'true'
         with:
-          node-version: 22
+          node-version: '22.24.0'
           cache: pnpm
       - if: env.HAS_CF_SECRETS == 'true'
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
       - if: env.HAS_CF_SECRETS == 'true'
         run: pnpm --filter @cloud-mcpfs/core build
       - name: wrangler deploy

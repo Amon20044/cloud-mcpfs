@@ -1,0 +1,26 @@
+{
+  "name": "cloud-mcpfs",
+  "version": "0.1.0",
+  "description": "A persistent filesystem and memory for AI agents, with an MCP server, Node.js SDK, copy-on-write branches and SQLite with optional R2 or S3.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Amon Sharma <https://heyamon.com>",
+  "repository": { "type": "git", "url": "git+https://github.com/Amon20044/cloud-mcpfs.git" },
+  "homepage": "https://github.com/Amon20044/cloud-mcpfs#readme",
+  "bugs": { "url": "https://github.com/Amon20044/cloud-mcpfs/issues" },
+  "engines": { "node": ">=22.13.0" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./sdk": { "types": "./dist/sdk/index.d.ts", "import": "./dist/sdk/index.js" },
+    "./node": { "types": "./dist/sdk/self-hosted.d.ts", "import": "./dist/sdk/self-hosted.js" },
+    "./sdk/node": { "types": "./dist/sdk/self-hosted.d.ts", "import": "./dist/sdk/self-hosted.js" },
+    "./core": { "types": "./dist/core/index.d.ts", "import": "./dist/core/index.js" },
+    "./package.json": "./package.json"
+  },
+  "bin": { "mcpfs": "./dist/cli/index.js" },
+  "files": ["dist", "src", "README.md", "LICENSE"],
+  "keywords": ["mcp", "model-context-protocol", "ai-agents", "agent-memory", "filesystem", "copy-on-write", "sqlite", "fts5", "cloudflare-r2", "s3", "self-hosted"],
+  "publishConfig": { "access": "public" }
+}

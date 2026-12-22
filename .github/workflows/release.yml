@@ -1,10 +1,7 @@
 name: Release
 
-# Cut a release by pushing a tag that matches the package versions:
-#   pnpm changelog 1.1.0 && (bump packages/*/package.json to 1.1.0) && git tag v1.1.0 && git push --tags
-# The workflow re-verifies the tagged commit, packs the publishable packages,
-# writes the GitHub Release from CHANGELOG.md and, only when the repository
-# variable NPM_PUBLISH is "true", publishes to npm with provenance.
+# Tag the version in release/npm/package.json. Verify one package and promote that
+# exact artifact. npm publishing requires the existing explicit repository opt-in.
 
 on:
   push:
@@ -30,32 +27,31 @@ jobs:
     name: verify tagged commit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.21.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: '22.24.0'
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Tag matches package versions
         run: node scripts/ci/check-release-version.mjs "$TAG"
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
-      - name: Pack publishable packages
+      - name: Pack the public SDK, core and CLI
         run: |
-          mkdir -p dist-pack
-          pnpm -r --filter @cloud-mcpfs/core --filter @cloud-mcpfs/sdk --filter @cloud-mcpfs/cli pack --pack-destination dist-pack
-          node scripts/ci/check-tarballs.mjs dist-pack
-          node scripts/ci/smoke-packed.mjs dist-pack
-      - uses: actions/upload-artifact@v4
+          node release/build.mjs
+          node scripts/ci/check-tarballs.mjs dist
+          node release/smoke.mjs dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages
-          path: dist-pack/*.tgz
+          path: dist/cloud-mcpfs-*.tgz
           if-no-files-found: error
 
   github-release:
@@ -65,10 +61,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: packages
           path: dist-pack
@@ -98,19 +94,15 @@ jobs:
       contents: read
       id-token: write # npm provenance
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ env.TAG }}
-      - uses: pnpm/action-setup@v4
+          name: packages
+          path: dist-pack
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          version: 11.21.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
+          node-version: '22.24.0'
           registry-url: https://registry.npmjs.org
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
+          package-manager-cache: false
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -118,4 +110,4 @@ jobs:
         run: |
           tag=latest
           case "$TAG" in *-*) tag=next ;; esac
-          pnpm -r --filter @cloud-mcpfs/core --filter @cloud-mcpfs/sdk --filter @cloud-mcpfs/cli publish --access public --no-git-checks --tag "$tag"
+          npm publish ./dist-pack/cloud-mcpfs-*.tgz --ignore-scripts --access public --tag "$tag"

@@ -19,6 +19,6 @@ export default defineConfig({
     include: ["packages/**/test/**/*.test.ts"],
     testTimeout: 20_000,
     // node:sqlite prints an ExperimentalWarning per worker on Node 22; keep test output readable.
-    poolOptions: { forks: { execArgv: ["--disable-warning=ExperimentalWarning"] } },
+    execArgv: ["--disable-warning=ExperimentalWarning"],
   },
 });

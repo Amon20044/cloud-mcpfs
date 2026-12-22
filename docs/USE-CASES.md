@@ -16,7 +16,7 @@ Cloud-MCPFS turns stateless LLM tool calls into **permanent, concurrent, rollbac
 - A reviewer agent inspects `diff("main", "agent-042")` and runs a conflict-checked 3-way `merge("agent-042", "main", { strategy: "abort" })`.
 
 ```ts
-import { McpfsClient } from "@cloud-mcpfs/sdk";
+import { McpfsClient } from "cloud-mcpfs/sdk";
 
 const base = new McpfsClient({ baseUrl: process.env.MCPFS_URL!, workspace: "monorepo", apiKey: process.env.MCPFS_API_KEY });
 
@@ -62,7 +62,7 @@ const merge = await base.merge("agent-3", "main", "abort");
 - **Belief evolution without silent corruption:** Use `memory.supersede(oldPath, replacement)` to record provenance xattrs (`memory.superseded_by` / `memory.supersedes`), `memory.checkpoint()` before risky consolidation, and `memory.rollback()` in O(delta) time if an agent hallucinates.
 
 ```ts
-import { McpfsClient, RemoteAgentMemory, toAnthropicTools, toOpenAITools } from "@cloud-mcpfs/sdk";
+import { McpfsClient, RemoteAgentMemory, toAnthropicTools, toOpenAITools } from "cloud-mcpfs/sdk";
 
 const client = new McpfsClient({ baseUrl: process.env.MCPFS_URL!, workspace: "org-brain", apiKey: process.env.MCPFS_API_KEY });
 const memory = new RemoteAgentMemory(client);

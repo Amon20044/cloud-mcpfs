@@ -1,64 +1,37 @@
-# CI/CD
+# Verify and package Cloud-MCPFS
 
-Every workflow lives in `.github/workflows/`. They are split by purpose so each one can be
-made a required check (or not) on its own.
+The public distribution is one package, `cloud-mcpfs`. The source workspaces compile independently during development. The published version comes from [the npm manifest](../release/npm/package.json).
 
-| Workflow | Runs on | What it proves |
+## What runs on GitHub?
+
+| Workflow | Trigger | Checks |
 | --- | --- | --- |
-| `ci.yml` | every PR, pushes to `main` | Build, typecheck and the Vitest suite on Node 22 and 24; FUSE script compiles; local benchmark smoke. The `ci` job is the single required check. |
-| `pr-hygiene.yml` | every PR | Title follows Conventional Commits; no new dependency with a known high-severity advisory or a GPL/AGPL licence; every workflow passes `actionlint`. |
-| `codeql.yml` | PRs, `main`, Mondays | CodeQL security-and-quality queries for TypeScript, the Python FUSE mount and the workflows themselves. |
-| `worker.yml` | PRs that touch the Worker or engine; manual; releases | Bundles the Worker with `wrangler deploy --dry-run` (no account needed) and keeps it under a size budget. Deploys only by hand or on a published release. |
-| `release.yml` | tags `v*.*.*` | Re-verifies the tagged commit, checks the tag matches the package versions, packs and inspects the tarballs, writes the GitHub Release from `CHANGELOG.md`, optionally publishes to npm. |
-| `stress.yml` | PRs, nightly, manual | Randomised model-based stress test (see `stress/README.md`). |
-| `examples.yml` | PRs, `main` | Runs every example with a fake model, so examples never rot. |
+| [CI](../.github/workflows/ci.yml) | Pull requests and pushes to main | Node 22 and 24 builds, type checks and tests, one packed install, randomized stress, local benchmark smoke, Python syntax and 25 offline examples |
+| [CodeQL](../.github/workflows/codeql.yml) | Source changes, main and a weekly schedule | JavaScript, TypeScript, Python and workflow analysis |
+| [PR hygiene](../.github/workflows/pr-hygiene.yml) | Pull requests | Title, workflow lint and optional dependency review |
+| [Worker](../.github/workflows/worker.yml) | Selected changes, manual runs or a published release | Bundle check. Deployments require the configured release or manual trigger and Cloudflare credentials. |
+| [Nightly stress](../.github/workflows/stress-nightly.yml) | Schedule or manual run | Randomized sequences and reproduction of known issues |
+| [Release](../.github/workflows/release.yml) | Version tag or explicit manual run | Verify the public version, build and test one archive, publish a GitHub release and optionally promote the verified archive to npm |
 
-Dependabot (`.github/dependabot.yml`) opens grouped weekly PRs for npm dev tooling and for
-the actions themselves.
+The aggregate `ci` check requires the npm package job. Maintainers can require that check, conventional titles and workflow lint in branch protection. The dependency review job additionally requires the dependency graph and the `DEPENDENCY_REVIEW` repository variable. Grouped Dependabot updates stay subject to normal tests and review.
 
-## Maintainer setup (one time)
+## Reproduce the public artifact
 
-Nothing below is needed for PR checks; they run without secrets.
+Start with a clean checkout. Use the repository's pinned pnpm version, a patched Node release from the CI matrix and a clean `dist` directory. Use Node 26.15.1 and npm 11.21.3 for the original 0.1.0 pack environment.
 
-1. **Branch protection on `main`:** require the checks `ci`, `conventional title` and
-   `actionlint`.
-2. **Dependency review (off until enabled):** turn on the Dependency graph
-   (Settings > Code security), set the repository variable `DEPENDENCY_REVIEW=true`, then
-   add `dependency review` to the required checks. Without the graph GitHub refuses the check.
-3. **Worker deploys:** create the GitHub Environments `staging` and `production`
-   (Settings > Environments), add required reviewers to `production`, and add the secrets
-   `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to each. Optional variable
-   `WRANGLER_ENV` picks an `env.<name>` block in `packages/worker/wrangler.jsonc`.
-   Once the auth fix in the P0 stack is merged, the deployed Worker answers 503 until the
-   Worker secret `MCPFS_API_KEYS` is set (`wrangler secret put MCPFS_API_KEYS`, keys of at
-   least 16 characters), so set it once per environment before the first deploy.
-4. **npm publishing (off by default):** the packages are `@cloud-mcpfs/core`, `@cloud-mcpfs/sdk`
-   and `@cloud-mcpfs/cli` (the `@mcpfs` scope on npm belongs to an unrelated project).
-   - On npmjs.com, create the free organization `cloud-mcpfs`, so you own the scope.
-   - Create a granular access token with read and write access to that organization's packages.
-   - In GitHub, add it as the secret `NPM_TOKEN` (repository secret, or a secret of the
-     Environment `npm`), and set the repository variable `NPM_PUBLISH=true`.
-   Packages are published publicly with npm provenance. `pnpm publish` turns each
-   `workspace:*` dependency into the released version.
-
-## Cutting a release
-
-```bash
-pnpm changelog 1.1.0                 # folds changes/*.md into CHANGELOG.md
-# bump "version" in packages/core, packages/sdk and packages/cli to 1.1.0
-git commit -am "chore(release): 1.1.0"
-git tag v1.1.0 && git push origin main --tags
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm check
+node scripts/ci/check-release-version.mjs v0.1.0
+node release/build.mjs
+node scripts/ci/check-tarballs.mjs dist
+node release/smoke.mjs dist
 ```
 
-A tag with a suffix such as `v1.1.0-rc.1` becomes a GitHub pre-release and, if npm
-publishing is on, goes out under the `next` dist-tag.
+The [builder](../release/build.mjs) checks the compiler and declaration package versions, compiles the core, SDK and CLI into one ESM tree, rewrites workspace imports and packs the public manifest, declarations, source, license and README. The smoke test installs the archive offline with lifecycle scripts disabled. It checks branch isolation, reopening a file larger than the inline threshold, the tool count, the MCP version, stdio and loopback HTTP. The published package has no runtime dependencies.
 
-## Running the same checks locally
+Review the exact tarball with `npm publish --dry-run --ignore-scripts ./dist/cloud-mcpfs-0.1.0.tgz`. After release compare the tested archive's SHA-512 integrity against `npm view cloud-mcpfs@0.1.0 dist.integrity`. Version numbers are immutable. Corrections to the package require a new version.
 
-```bash
-pnpm install --frozen-lockfile
-pnpm check                                   # build + typecheck + tests
-node scripts/ci/check-release-version.mjs v1.0.0
-pnpm --filter @cloud-mcpfs/worker exec wrangler deploy --dry-run --outdir /tmp/worker
-node scripts/ci/worker-bundle-size.mjs /tmp/worker/index.js
-```
+## Release controls
+
+For future releases update the public manifest, npm README, release notes and compiler pins where needed. Keep a tag consistent with the version. Never publish individual workspace packages. The automated npm job requires a repository opt-in, an authorized publishing environment and npm authentication. An ordinary push to main does not publish a package or deploy infrastructure. The Worker workflow can deploy on a published GitHub release. Check environment protections and deployment intent before creating one.

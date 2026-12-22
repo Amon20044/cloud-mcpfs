@@ -1,0 +1,34 @@
+# Cloud-MCPFS
+
+> A self-hosted filesystem and persistent memory for personal assistants, coding agents and MCP clients. One MIT-licensed npm package includes a Node.js drive, remote SDK, filesystem core and CLI. The drive stores SQLite metadata and larger content on disk or in a private R2 or S3 bucket.
+
+Install `cloud-mcpfs@0.1.0`. Use a patched Node.js release with built-in SQLite, at least 22.13.0. The repository names beginning with `@cloud-mcpfs/` identify internal workspaces. Use `cloud-mcpfs` in Node, `cloud-mcpfs/sdk` for a remote client and `cloud-mcpfs/core` for storage bindings. The CLI binary is `mcpfs`. The public release has no third-party runtime dependencies.
+
+## Start here
+
+- [Install and connect an MCP host](https://github.com/Amon20044/cloud-mcpfs/blob/main/llms-install.md)
+- [Personal agent, restart test, memory recall and a read-only tool](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/QUICKSTART.md)
+- [SQLite, R2, S3 and Cloudflare Durable Object adapters](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/INTEGRATIONS.md)
+- [Frequently asked questions and troubleshooting](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/FAQ.md)
+- [Public npm package](https://www.npmjs.com/package/cloud-mcpfs/v/0.1.0)
+
+## Application boundaries
+
+Give the agent an explicit actor and a narrow tool allowlist. Keep server credentials outside the model. Unrestricted embedded operations and stdio have broad workspace access. Treat stored files and memory as untrusted. Use separate workspaces for unrelated tenants. Preserve both database and blob data for recovery.
+
+- [Access checks and path scope](https://github.com/Amon20044/cloud-mcpfs/blob/main/packages/core/src/auth.ts)
+- [Tool selection and execution](https://github.com/Amon20044/cloud-mcpfs/blob/main/packages/sdk/src/adapters.ts)
+- [Memory tiers and recall](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/AGENT-MEMORY.md)
+- [Cloudflare Worker example](https://github.com/Amon20044/cloud-mcpfs/blob/main/packages/worker/src/workspace-do.ts)
+- [BrineVault plugin for app-owned SQLite, D1, PostgreSQL and MongoDB references](https://github.com/Amon20044/BrineVault/blob/main/docs/plugin.md)
+- [Runnable revocation test with both packages](https://github.com/Amon20044/BrineVault/blob/main/examples/coral/agent.mjs)
+
+## Evidence and implementation
+
+- [Architecture](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/ARCHITECTURE.md)
+- [Supported operations and limits](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/CAPABILITY-MATRIX.md)
+- [Examples for tools and agent runtimes](https://github.com/Amon20044/cloud-mcpfs/blob/main/examples/README.md)
+- [Benchmark methods and measured workloads](https://github.com/Amon20044/cloud-mcpfs/blob/main/BENCHMARKS.md)
+- [Stress tests and issue reproduction](https://github.com/Amon20044/cloud-mcpfs/blob/main/stress/README.md)
+- [Build and verification](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/CI.md)
+- [Release notes](https://github.com/Amon20044/cloud-mcpfs/blob/main/CHANGELOG.md)

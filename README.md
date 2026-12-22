@@ -11,18 +11,52 @@
   <a href="./skills/cloud-mcpfs/SKILL.md"><img src="https://img.shields.io/badge/Agent%20Skill-SKILL.md-8b5cf6.svg" alt="Agent Skill Included" /></a>
 </p>
 
-# Cloud-MCPFS (`cloud-mcpfs`)
+# Cloud-MCPFS
 
-**Permanent storage. Disposable compute.**
+**A persistent filesystem and memory for AI agents.** Keep your assistant's notes, files and drafts when its process exits. Give a coding agent a copy-on-write branch to edit. Review what changed before merging it back.
 
-A persistent, Linux/POSIX-modeled cloud filesystem, resource-aware 4-layer search engine, 4-tier `AgentMemory`, and O(1) Copy-on-Write workspace engine for autonomous AI agents. **Self-hosted**: your own SQLite and your own R2 / S3 bucket (or local disk), with an optional Cloudflare Worker template for your own account — **zero hardcoded defaults** and **zero framework lock-in**.
+[Install from npm](https://www.npmjs.com/package/cloud-mcpfs/v/0.1.0) · [Personal agent quickstart](docs/QUICKSTART.md) · [Storage adapters](docs/INTEGRATIONS.md) · [MCP setup](llms-install.md) · [FAQ](docs/FAQ.md) · [Benchmarks](BENCHMARKS.md) · [llms.txt](llms.txt)
 
-> *The agent is permanent. Its workspace and memory are permanent. Its computer is temporary.*
+## Start with one package
 
-> **How does `cloud-mcpfs` relate to OpenAI's `mcpfs`?**
-> OpenAI's `mcpfs` maps existing MCP servers onto a read-only local Linux filesystem so bash agents can call MCP tools like shell scripts. **`cloud-mcpfs` goes the other direction**: it is the persistent, writable, versioned cloud Linux filesystem and AI Agent Drive itself (SQLite metadata plus FastCDC content-addressed chunks in your own R2/S3 bucket or local disk), exposing full file CRUD, surgical edits, O(1) CoW branches, and 4-tier AgentMemory over MCP, SDKs, a CLI and FUSE3 so any disposable serverless sandbox can selectively pull only the workspace files and folders it needs.
+Install the SDK, core and `mcpfs` command together. Use a patched Node.js release with built-in SQLite, at least 22.13.0. There are no third-party runtime dependencies.
 
----
+```sh
+npm install cloud-mcpfs@0.1.0
+```
+
+Save this as `quickstart.mjs` and run `node quickstart.mjs` in a fresh project. The example uses your disk. No model key, cloud account or server is needed.
+
+```js
+import { createSelfHostedMcpfs } from 'cloud-mcpfs'
+
+const drive = createSelfHostedMcpfs({ sqlitePath: './workspace.db', env: {} })
+try {
+  await drive.vfs.writeFile('/notes/brief.md', 'Keep the original footage.', { createParents: true })
+  console.log(await drive.vfs.readText('/notes/brief.md'))
+} finally {
+  drive.close()
+}
+```
+
+The output is `Keep the original footage.` Reopen the same database and blob directory to continue. [Try the restart test and a read-only agent](docs/QUICKSTART.md) or [connect your own R2 or S3 bucket](docs/INTEGRATIONS.md).
+
+## Which interface should I use?
+
+| Goal | Entry point |
+| --- | --- |
+| Run an agent in Node.js | `createSelfHostedMcpfs` from `cloud-mcpfs` |
+| Connect to a running service | `McpfsClient` from `cloud-mcpfs/sdk` |
+| Integrate a Durable Object, R2 binding or custom blob store | `LinuxVfsEngine` from `cloud-mcpfs/core` |
+| Give an MCP host a local drive | `npx --no-install mcpfs stdio` in an isolated project directory |
+| Reuse the original across boards and check consent on each citation | [BrineVault with D1, PostgreSQL, MongoDB or SQLite](docs/INTEGRATIONS.md#postgresql-and-mongodb-with-brinevault) |
+
+For an agent that cites a private file, keep the original and its permissions in [BrineVault](https://github.com/Amon20044/BrineVault). Store a small revision-bound pointer on the agent's drive. The following local demo checks what happens when the user withdraws consent. Use Node 26.15.1 for both packages.
+
+```sh
+npm install brinevault@0.1.0
+node node_modules/brinevault/examples/coral/agent.mjs
+```
 
 ## Top-Level Architecture
 
@@ -125,7 +159,9 @@ The gap is mostly network round trips: the engine answers metadata from SQLite i
 
 ---
 
-## Packages & Agent Skill
+## Source packages and agent skill
+
+The scoped names below identify internal workspaces. The public package is `cloud-mcpfs`. Its subpaths are listed above.
 
 | Path | Package | Purpose |
 | --- | --- | --- |
@@ -141,102 +177,45 @@ The gap is mostly network round trips: the engine answers metadata from SQLite i
 
 ---
 
-## Quickstart (Self-Hosted: Your SQLite, Your R2 / S3 or Local Disk)
+## Build from source
 
 Cloud-MCPFS is a library and an MCP server that you run yourself: inside your app or agent runtime, as a local MCP server, or on your own Cloudflare account. There is no hosted service.
 
 ```bash
 git clone https://github.com/Amon20044/cloud-mcpfs.git
 cd cloud-mcpfs
-pnpm install
+pnpm install --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm check             # typecheck + the Vitest suites
 
 # then try the examples (Node 22.13+)
-cd examples && pnpm install
+cd examples && pnpm install --frozen-lockfile --ignore-scripts
 pnpm start 01-quickstart.ts
 pnpm all               # all 25
 ```
 
 Storage settings are read from the environment (`cp .env.example .env`). With no bucket configured, chunks go to a local folder.
 
-### Install from npm
+### Add a tool adapter
 
-`@cloud-mcpfs/core`, `@cloud-mcpfs/sdk` and `@cloud-mcpfs/cli` are set up for npm; the first release is not published yet, so until then use the source build above.
+With a drive open, tell the host exactly which operations the agent may request. This example exposes one read tool on a single branch and restricts the local actor to `/notes`. Keep the unrestricted drive in trusted code.
 
-```bash
-npm install @cloud-mcpfs/sdk            # client, adapters and the self-hosted drive (pulls in @cloud-mcpfs/core)
-npx @cloud-mcpfs/cli serve --port 8787  # MCP server over your own SQLite file and bucket
-npx @cloud-mcpfs/cli stdio              # MCP server for a host that starts it
-```
-
-Node 22 or later is required (the drive uses the built-in `node:sqlite`). The Worker in `packages/worker` is a template you deploy, not a package.
-
-### 1. In Your Own Node / TypeScript Agent (No Server)
-
-```ts
-import { createSelfHostedMcpfs, loadDotEnv } from "@cloud-mcpfs/sdk/node";
-
-loadDotEnv(".env");
-const drive = createSelfHostedMcpfs(); // SQLite file + your R2/S3 bucket, or local disk
-
-await drive.vfs.writeFile("/notes/plan.md", "# Plan\n", { createParents: true });
-drive.vfs.fork("main", "agent-01");                       // O(1) copy-on-write branch
-await drive.vfs.editFile("/notes/plan.md", "# Plan", "# Plan v2", { branch: "agent-01" });
-const hits = await drive.vfs.search("plan", { mode: "balanced" });
-await drive.memory.remember({ tier: "semantic", key: "user timezone", content: "Works from UTC+05:30." });
-```
-
-The same 67 tools, ready for each framework. Trim them with `include`, `categories` or `readOnly`, and pin them with `branch` + `lockBranch` and an `actor` (scopes, path prefixes, branches):
-
-```ts
-const tools = { readOnly: false, branch: "agent-01", lockBranch: true };
-
-const openai = drive.openAI(tools);        // { tools, handleToolCall } for Chat Completions
-const anthropic = drive.anthropic(tools);  // { tools, handleToolUse } for Messages
-const langchain = drive.langChain(tools);  // { name, description, schema, func }[]
-const vercel = drive.vercelAI(tools);      // { description, inputSchema, execute } per tool
-```
-
-With AI SDK 5 or later, wrap each Vercel AI tool as `tool({ description, inputSchema: jsonSchema(def.inputSchema), execute: def.execute })`; [`examples/_shared/ai-sdk.ts`](./examples/_shared/ai-sdk.ts) has a ready helper. Full agent loops for each framework are in [`examples/`](./examples) (14 to 20).
-
-### 2. As an MCP Server for Claude Desktop, Claude Code, Cursor and Other Hosts
-
-**`mcpfs stdio`**, started by the host:
-
-```json
-{
-  "mcpServers": {
-    "cloud-mcpfs": {
-      "command": "node",
-      "args": ["/path/to/cloud-mcpfs/packages/cli/dist/index.js", "stdio"],
-      "env": {
-        "MCPFS_SQLITE_PATH": "/path/to/agent-drive/workspace.db",
-        "R2_S3_ENDPOINT": "https://<account-id>.r2.cloudflarestorage.com",
-        "R2_BUCKET": "my-agent-drive",
-        "R2_ACCESS_KEY_ID": "<your-key>",
-        "R2_SECRET_ACCESS_KEY": "<your-secret>"
-      }
-    }
-  }
+```js
+const options = {
+  include: ['fs_cat'], readOnly: true, branch: 'main', lockBranch: true,
+  actor: { agent: 'reader', scopes: ['read'], allowedBranches: ['main'], allowedPrefixes: ['/notes'] }
 }
+const assistant = drive.openAI(options)
+const result = await assistant.execute('fs_cat', { path: '/notes/brief.md' })
 ```
 
-**`mcpfs serve`**, Streamable HTTP at `/mcp` (plus `GET /health`):
+The same options work with `drive.anthropic`, `drive.langChain` and `drive.vercelAI`. Use [the local agent demo](docs/QUICKSTART.md) to test this without calling a model. The [repository examples](examples/README.md) include full framework loops.
 
-```bash
-node packages/cli/dist/index.js serve --port 8787            # listens on 127.0.0.1 only
+### Connect an MCP host
 
-# Beyond localhost (Docker, a VPS), keys are required:
-MCPFS_HOST=0.0.0.0 MCPFS_API_KEYS="ci:read+write:<secret-16+-chars>, viewer:read:<secret>" \
-  node packages/cli/dist/index.js serve --port 8787
-```
+Use [the stdio configuration](llms-install.md) for a trusted personal assistant, or start a loopback server with `npx --no-install mcpfs serve --port 8787`. A Streamable HTTP client uses `http://127.0.0.1:8787/mcp`. A JavaScript `McpfsClient` takes the origin without `/mcp`. Keep unauthenticated demos private. Configure scoped keys and TLS before accepting remote traffic.
 
-Clients send `Authorization: Bearer <secret>`; each key's name becomes the agent in the audit log and its scopes decide what it may do. `MCPFS_API_KEY` alone still works as one key with every scope. Examples [10](./examples/10-mcp-stdio-client.ts) and [11](./examples/11-mcp-http-serve.ts) connect the official MCP client to each server.
-
-One request can't take the server down or fill its memory. A body over `MCPFS_MAX_BODY_BYTES` (16 MiB) gets `413`, a batch over `MCPFS_MAX_BATCH` (100 calls) is refused whole, and a batch runs `MCPFS_BATCH_CONCURRENCY` (8) calls at a time.
-
-### 3. Optional: Deploy on Your Own Cloudflare Account (`packages/worker`)
+### Deploy the optional Cloudflare Worker template
 
 `packages/worker` is a deployment template: a Worker in front of one SQLite Durable Object per workspace, chunks in R2, and optional D1 FTS5.
 
@@ -249,13 +228,13 @@ pnpm --filter @cloud-mcpfs/worker deploy
 npx wrangler secret put MCPFS_API_KEYS --config packages/worker/wrangler.jsonc
 ```
 
-The Worker answers `503` until keys are set (each at least 16 characters). For local `wrangler dev` only, `MCPFS_INSECURE_NO_AUTH=1` turns auth off. Talk to it with `McpfsClient` from `@cloud-mcpfs/sdk`, or point an MCP host at `https://<worker>/mcp?workspace=<name>`; [example 12](./examples/12-worker-client.ts) does both.
+The Worker answers `503` until keys are set (each at least 16 characters). For local `wrangler dev` only, `MCPFS_INSECURE_NO_AUTH=1` turns auth off. Talk to it with `McpfsClient` from `cloud-mcpfs/sdk`, or point an MCP host at `https://<worker>/mcp?workspace=<name>`; [example 12](./examples/12-worker-client.ts) does both.
 
 ---
 
 ## Status
 
-Cloud-MCPFS is pre-1.0. The engine, memory, search and MCP server are implemented and tested, and APIs may still change. Fixes found in a full review are landing as small pull requests, each with a test that fails before the fix: garbage collection on deep trees and under concurrent writes, reads of missing data, deep fork chains, restore, server and Worker authentication, and stricter MCP argument checking. Until they merge, run `gc` only on data you can restore, and don't expose `mcpfs serve` or the Worker beyond localhost without keys. Open work: [pull requests](https://github.com/Amon20044/cloud-mcpfs/pulls).
+Cloud-MCPFS 0.1.0 is an early release. Test permissions, backups and restore with your own workload before relying on it. Keep a recoverable copy before garbage collection. See [the stress issue register](stress/known-issues.json) and [open changes](https://github.com/Amon20044/cloud-mcpfs/pulls).
 
 ---
 
@@ -269,6 +248,11 @@ Cloud-MCPFS is pre-1.0. The engine, memory, search and MCP server are implemente
 ---
 
 ## Documentation
+
+- [Quickstart for personal agents](docs/QUICKSTART.md)
+- [Cloudflare, SQLite, R2, S3 and application databases](docs/INTEGRATIONS.md)
+- [Frequently asked questions](docs/FAQ.md)
+- [Agent-readable index](llms.txt)
 
 - [examples/README.md](./examples/README.md): what each of the 25 examples shows and how to run them with a real model.
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md): top-level architecture, the six systems, stable node storage, 4-layer search and the disposable compute lifecycle.

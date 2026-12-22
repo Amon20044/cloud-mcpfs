@@ -1,12 +1,10 @@
-# Using Cloud MCPFS as an Agent's Persistent Brain & Long-Term Memory
+# Persistent memory for an AI agent
 
-Why do AI agents forget, hallucinate over stale context, or overwrite each other's work? Because most agent runtimes either keep state in ephemeral local `/tmp` folders or dump everything into an uninspectable vector store where facts can't be diffed, branched, surgically edited, or rolled back.
+A personal assistant can save a preference on one run, recall it after a restart and retire it when it changes. Cloud-MCPFS stores memory as versioned files. The host decides which observations are worth keeping and which tool calls can read or change them.
 
-Cloud MCPFS turns **Linux filesystem primitives** into a **persistent, forkable, auditable agent memory engine** ("Everything is a File").
+[Run a local example](QUICKSTART.md) · [Choose a storage adapter](INTEGRATIONS.md) · [MCP client setup](../llms-install.md)
 
----
-
-## 1. Four-Tier Memory Layout (100% Configurable)
+## Where does memory live?
 
 Every path below is configurable via `config.memory` (`MemoryLayoutConfig`):
 
@@ -27,16 +25,16 @@ Every path below is configurable via `config.memory` (`MemoryLayoutConfig`):
 Each memory file is plain **Markdown with YAML frontmatter** (`tier`, `key`, `updated_at`, `source`, `confidence`, `tags`), so:
 - Humans can read, edit, or `diff` an agent's memory directly using standard tools (`cat`, `grep`, `tree`, FUSE mount).
 - Agents can surgically update lines (`fs_edit_lines`, `fs_copy_lines`) instead of rewriting whole documents.
-- Every write automatically indexes into **D1 FTS5**, powering sub-10ms 4-layer `memory_recall()`.
+- The Node drive uses local SQLite FTS5 by default. The Worker can use an optional D1 search index. Retrieval time depends on the corpus and search budget.
 
 ---
 
-## 2. Safe Multi-Agent Memory Lifecycle (Fork -> Work -> Verify -> Merge)
+## How can an agent propose a change safely?
 
-Never let an autonomous agent mutate shared production memory directly without a safety net:
+Use a branch for each run. Give the agent a scoped client. Keep consolidation and rollback under host control. This snippet assumes an authenticated service and a trusted reviewer before the merge.
 
 ```ts
-import { McpfsClient, RemoteAgentMemory } from "@cloud-mcpfs/sdk";
+import { McpfsClient, RemoteAgentMemory } from "cloud-mcpfs/sdk";
 
 const client = new McpfsClient({
   baseUrl: process.env.MCPFS_URL!,
@@ -79,18 +77,18 @@ if (!merge.ok) {
 
 ---
 
-## 3. Drop-In Tool Calling in Any AI Framework (Zero Boilerplate)
+## How do tool adapters work?
 
-All **42 Linux FS, surgical line-editing, occurrence search, branching, and memory tools** are exposed through zero-dependency adapters in `@cloud-mcpfs/sdk`:
+The registry contains **67 MCP tools**. Select just the operations a task needs. The following snippets share the same `client`. Use a scoped API key and enforce access on the server.
 
 ### OpenAI / DeepSeek / OpenCode / Groq / xAI
 ```ts
-import { McpfsClient, toOpenAITools } from "@cloud-mcpfs/sdk";
+import { McpfsClient, toOpenAITools } from "cloud-mcpfs/sdk";
 
 const client = new McpfsClient({ baseUrl: process.env.MCPFS_URL!, workspace: "app", apiKey: process.env.MCPFS_API_KEY });
 const { tools, handleToolCall } = toOpenAITools(client, {
-  categories: ["read", "write", "search", "memory"], // optional filter
-  branch: "agent/feature-x",
+  include: ["fs_cat", "fs_search"], readOnly: true,
+  branch: "main",
   lockBranch: true, // prevent the LLM from escaping its forked branch
 });
 
@@ -101,9 +99,9 @@ const { tools, handleToolCall } = toOpenAITools(client, {
 
 ### Anthropic Claude SDK
 ```ts
-import { toAnthropicTools } from "@cloud-mcpfs/sdk";
+import { toAnthropicTools } from "cloud-mcpfs/sdk";
 
-const { tools, handleToolUse } = toAnthropicTools(client, { readOnly: false });
+const { tools, handleToolUse } = toAnthropicTools(client, { include: ["fs_cat"], readOnly: true });
 // Pass `tools` to anthropic.messages.create({ model, max_tokens, tools, messages })
 // For each tool_use block:
 // const resultBlock = await handleToolUse(block);
@@ -111,29 +109,21 @@ const { tools, handleToolUse } = toAnthropicTools(client, { readOnly: false });
 
 ### Vercel AI SDK
 ```ts
-import { toVercelAITools } from "@cloud-mcpfs/sdk";
+import { toVercelAITools } from "cloud-mcpfs/sdk";
 
 const tools = toVercelAITools(client, {
   include: ["fs_cat", "fs_edit_lines", "fs_copy_lines", "fs_search", "fs_search_occurrences", "memory_remember", "memory_recall"],
 });
-// Pass `tools` straight to generateText({ model, tools, prompt })
+// Wrap each definition with the framework adapter in examples/_shared/ai-sdk.ts.
 ```
 
 ### LangChain / LangGraph
 ```ts
-import { toLangChainTools } from "@cloud-mcpfs/sdk";
+import { toLangChainTools } from "cloud-mcpfs/sdk";
 
 const tools = toLangChainTools(client, { categories: ["read", "search", "memory"] });
 ```
 
-### Native MCP (Claude Desktop, Cursor, Windsurf, T3 Code, Codex)
-```ts
-import { toMcpServerConfig } from "@cloud-mcpfs/sdk";
+### Native MCP clients
 
-console.log(JSON.stringify(toMcpServerConfig({
-  baseUrl: process.env.MCPFS_URL!,
-  workspace: "my-repo",
-  apiKey: process.env.MCPFS_API_KEY,
-  agent: "cursor",
-}), null, 2));
-```
+Use [the local stdio example](../llms-install.md) or pass the service URL and scoped headers through the host's secure configuration. Never print a configuration object that contains credentials.
