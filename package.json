@@ -49,7 +49,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260405.0",
     "@types/node": "^22.15.0",
-    "typescript": "^5.8.3",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2",
     "wrangler": "^4.167.0"
   }
