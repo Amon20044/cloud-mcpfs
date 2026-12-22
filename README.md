@@ -15,15 +15,17 @@
 
 **A persistent filesystem and memory for AI agents.** Keep your assistant's notes, files and drafts when its process exits. Give a coding agent a copy-on-write branch to edit. Review what changed before merging it back.
 
-[Install from npm](https://www.npmjs.com/package/cloud-mcpfs/v/0.1.1) · [Personal agent quickstart](docs/QUICKSTART.md) · [Storage adapters](docs/INTEGRATIONS.md) · [MCP setup](llms-install.md) · [FAQ](docs/FAQ.md) · [Benchmarks](BENCHMARKS.md) · [llms.txt](llms.txt)
+[Install from npm](https://www.npmjs.com/package/cloud-mcpfs) · [Personal agent quickstart](docs/QUICKSTART.md) · [Storage adapters](docs/INTEGRATIONS.md) · [MCP setup](llms-install.md) · [FAQ](docs/FAQ.md) · [Benchmarks](BENCHMARKS.md) · [llms.txt](llms.txt)
 
 ## Start with one package
 
 Install the SDK, core and `mcpfs` command together. Use a patched Node.js release with built-in SQLite, at least 22.13.0. There are no third-party runtime dependencies.
 
 ```sh
-npm install cloud-mcpfs@0.1.1
+npm install --save-exact cloud-mcpfs@0.1
 ```
+
+The command selects the newest published 0.1 patch and records its exact version. Check it with `npm ls cloud-mcpfs`. If it is 0.1.0, use a disposable local workspace. For a service that handles real credentials, use the [0.1.1 source or newer](docs/CI.md#reproduce-the-public-artifact) for the updated CLI diagnostics.
 
 Save this as `quickstart.mjs` and run `node quickstart.mjs` in a fresh project. The example uses your disk. No model key, cloud account or server is needed.
 
@@ -234,7 +236,7 @@ The Worker answers `503` until keys are set (each at least 16 characters). For l
 
 ## Status
 
-Cloud-MCPFS 0.1.1 is an early release. Test permissions, backups and restore with your own workload before relying on it. Keep a recoverable copy before garbage collection. See [the stress issue register](stress/known-issues.json) and [open changes](https://github.com/Amon20044/cloud-mcpfs/pulls).
+The 0.1 series is for early adopters. Test permissions, backups and restore with your own workload before relying on it. Keep a recoverable copy before garbage collection. See [the stress issue register](stress/known-issues.json) and [open changes](https://github.com/Amon20044/cloud-mcpfs/pulls).
 
 ---
 

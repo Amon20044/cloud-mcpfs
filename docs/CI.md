@@ -17,6 +17,8 @@ The aggregate `ci` check requires the npm package job. Maintainers can require t
 
 ## Reproduce the public artifact
 
+The [original 0.1.0 npm package](https://www.npmjs.com/package/cloud-mcpfs/v/0.1.0) corresponds to [f2ec19e](https://github.com/Amon20044/cloud-mcpfs/tree/f2ec19e79609d686ba1b04fc7210fb5d62c527f6). Current source includes the CLI diagnostics fix prepared for 0.1.1. Check `npm view cloud-mcpfs version` to see what the registry serves. To use the patch directly from the checkout, follow the verification steps and install the resulting archive in your application with `npm install --ignore-scripts /absolute/path/to/dist/cloud-mcpfs-0.1.1.tgz`.
+
 Start with a clean checkout. Use the repository's pinned pnpm version, a patched Node release from the CI matrix and a clean `dist` directory. Use Node 26.15.1 and npm 11.21.3 for the 0.1.1 pack environment.
 
 ```sh

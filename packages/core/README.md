@@ -5,7 +5,7 @@ The Cloud MCPFS engine: a Linux/POSIX-style virtual filesystem for AI agents on 
 Most apps want [`cloud-mcpfs/sdk`](https://www.npmjs.com/package/cloud-mcpfs), which wires this engine to a SQLite file and a bucket for you. Use core directly to embed the engine with your own storage adapters.
 
 ```bash
-npm install cloud-mcpfs@0.1.1
+npm install --save-exact cloud-mcpfs@0.1
 ```
 
 ```ts

@@ -2,7 +2,7 @@
 
 > A self-hosted filesystem and persistent memory for personal assistants, coding agents and MCP clients. One MIT-licensed npm package includes a Node.js drive, remote SDK, filesystem core and CLI. The drive stores SQLite metadata and larger content on disk or in a private R2 or S3 bucket.
 
-Install `cloud-mcpfs@0.1.1`. Use a patched Node.js release with built-in SQLite, at least 22.13.0. The repository names beginning with `@cloud-mcpfs/` identify internal workspaces. Use `cloud-mcpfs` in Node, `cloud-mcpfs/sdk` for a remote client and `cloud-mcpfs/core` for storage bindings. The CLI binary is `mcpfs`. The public release has no third-party runtime dependencies.
+Install with `npm install --save-exact cloud-mcpfs@0.1`. Check the resolved version. Use 0.1.1 or newer for services handling real credentials. The repository includes a source build guide. Use a patched Node.js release with built-in SQLite, at least 22.13.0. The repository names beginning with `@cloud-mcpfs/` identify internal workspaces. Use `cloud-mcpfs` in Node, `cloud-mcpfs/sdk` for a remote client and `cloud-mcpfs/core` for storage bindings. The CLI binary is `mcpfs`. The public release has no third-party runtime dependencies.
 
 ## Start here
 
@@ -10,7 +10,7 @@ Install `cloud-mcpfs@0.1.1`. Use a patched Node.js release with built-in SQLite,
 - [Personal agent, restart test, memory recall and a read-only tool](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/QUICKSTART.md)
 - [SQLite, R2, S3 and Cloudflare Durable Object adapters](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/INTEGRATIONS.md)
 - [Frequently asked questions and troubleshooting](https://github.com/Amon20044/cloud-mcpfs/blob/main/docs/FAQ.md)
-- [Public npm package](https://www.npmjs.com/package/cloud-mcpfs/v/0.1.1)
+- [Public npm package](https://www.npmjs.com/package/cloud-mcpfs)
 
 ## Application boundaries
 
